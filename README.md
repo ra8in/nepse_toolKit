@@ -10,7 +10,7 @@ A responsive **FastAPI** and vanilla **HTML/CSS/JS** web application for Nepal S
   - Sort and filter **Book Close** dates (`Sort`, `Soon` upcoming soonest-first, `All Open` not yet closed).
   - Paginated (50 entries per page) with FY badges, status tags (`Proposed`, `AGM Notice`, `Approved`), and live LTP display.
   - Per-row three-dot action menu (`⋮`) to pre-fill **Calculate Dividend**, **Adjust Bonus Price**, or **Adjust Right Price**.
-  - Cooldown-protected **Reload** (`180s` cooldown, full feed or single symbol lookup) that fetches live NEPSE disclosures without overwriting saved storage.
+  - Cooldown-protected **Reload** (`180s` cooldown, full feed or single symbol lookup) that merges and saves live NEPSE records into storage.
 - **Calculators (`/calculator`)**:
   - **Buy / Sell (`/calculator`)** - Net payable/receivable, NEPSE tiered broker commission slabs (`0.36%` down to `0.24%`, min Rs 10), `0.015%` SEBON fee, `Rs 25` CDSC DP charge, Individual/Institutional CGT (`5%`, `3.75%`, `10%`), and exact break-even sell price.
   - **Price Adjustment (`/calculator/adjustment`)** - Separate **Bonus Share** and **Right Share** post-book-close price adjustments.

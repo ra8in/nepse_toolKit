@@ -1697,6 +1697,7 @@
       state.dividends.items = Array.isArray(data.items) ? data.items : state.dividends.items;
       state.dividends.lastUpdated = data.last_updated || state.dividends.lastUpdated;
       state.dividends.reloadedAt = data.reloaded_at || new Date().toISOString();
+      state.dividends.source = data.source || state.dividends.source;
       if (data.cooldown_remaining_seconds > 0) {
         startCooldown(data.cooldown_remaining_seconds);
       }
@@ -1721,9 +1722,15 @@
 
       state.dividends.page = 1;
       renderDividendsList();
-      noticeBanner.textContent = symbol
-        ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found). Saved list unchanged.`
-        : `Live NEPSE check complete (${data.live_count || 0} recent disclosure(s) merged). Saved list unchanged.`;
+      if (data.saved) {
+        noticeBanner.textContent = symbol
+          ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found) and saved.`
+          : `Live NEPSE check complete (${data.live_count || 0} recent disclosure(s) merged and saved).`;
+      } else {
+        noticeBanner.textContent = symbol
+          ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found). Saved list unchanged.`
+          : `Live NEPSE check complete (no new disclosures found). Saved list unchanged.`;
+      }
       noticeBanner.hidden = false;
     } catch {
       errBanner.textContent = "Could not reach NEPSE right now. Showing last saved list.";

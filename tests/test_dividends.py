@@ -430,20 +430,29 @@ def test_get_dividends_never_calls_nepse(isolated_dividend_service):
     assert data["items"][0]["symbol"] == "OLDCO"
 
 
-def test_reload_enforces_cooldown_and_does_not_overwrite_saved_file(isolated_dividend_service):
+def test_reload_enforces_cooldown_and_saves_merged_records(isolated_dividend_service):
     service, fetcher, cache_file = isolated_dividend_service
-    before_text = cache_file.read_text(encoding="utf-8")
 
-    # First live reload succeeds
+    # First live reload succeeds and saves merged records to cache/Blob
     res = client.post("/api/dividends/reload", json={})
     assert res.status_code == 200
     body = res.json()
     assert fetcher.calls == 1
     assert body["reloaded_at"] is not None
+    assert body["saved"] is True
     assert body["items"][0]["symbol"] == "TESTCO"
     assert body["items"][0]["is_live"] is True
-    # Saved file must remain untouched
-    assert cache_file.read_text(encoding="utf-8") == before_text
+
+    # Saved file must now include TESTCO cleanly (without transient is_live marker)
+    saved_after = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert saved_after["items"][0]["symbol"] == "TESTCO"
+    assert "is_live" not in saved_after["items"][0]
+    assert any(item["symbol"] == "OLDCO" for item in saved_after["items"])
+
+    # Subsequent GET /api/dividends returns persisted TESTCO without calling NEPSE
+    after_get = client.get("/api/dividends").json()
+    assert after_get["items"][0]["symbol"] == "TESTCO"
+    assert fetcher.calls == 1
 
     # Immediate second reload hits 429 cooldown without calling NEPSE
     second = client.post("/api/dividends/reload", json={})

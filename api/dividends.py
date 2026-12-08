@@ -1173,7 +1173,7 @@ class DividendService:
         }
 
     async def reload_live(self, symbol: str | None = None) -> dict[str, Any]:
-        """Fetch live NEPSE data with cooldown without modifying saved Blob storage."""
+        """Fetch live NEPSE data with cooldown, merge into existing records, and save."""
         clean_symbol = symbol.strip().upper() if symbol and symbol.strip() else None
         if clean_symbol and not _ALPHA_SYMBOL_RE.match(clean_symbol):
             raise ValueError("Stock symbol must contain letters only (e.g. NABIL, UNL, NICA).")
@@ -1205,12 +1205,33 @@ class DividendService:
         )
         if raw_disclosures:
             resolve_book_close_from_news(merged, raw_disclosures)
+
+        last_updated = saved.get("last_updated")
+        source = saved.get("source", "nepse_saved")
+        was_saved = False
+        if fresh:
+            try:
+                updated = await self.store.save(
+                    {
+                        "last_updated": utc_now_iso(),
+                        "batch_cursor": saved.get("batch_cursor", 0),
+                        "total_companies": saved.get("total_companies", 0),
+                        "items": merged,
+                    }
+                )
+                last_updated = updated["last_updated"]
+                source = updated["source"]
+                was_saved = True
+            except Exception:
+                was_saved = False
+
         return {
-            "last_updated": saved.get("last_updated"),
+            "last_updated": last_updated,
             "reloaded_at": utc_now_iso(),
             "reloaded_symbol": clean_symbol,
             "live_count": len(fresh),
-            "source": "nepse_live",
+            "saved": was_saved,
+            "source": source,
             "cooldown_seconds": self.cooldown_seconds,
             "cooldown_remaining_seconds": self.cooldown_seconds,
             "total_companies": saved.get("total_companies", 0),
