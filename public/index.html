@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#070a0d">
+  <meta name="description" content="NEPSE Toolkit - Secondary trade P&amp;L, break-even price, bonus &amp; right price adjustments, dividend tax, and share averaging (WACC).">
+  <title>NEPSE Toolkit</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css?v=16">
+</head>
+<body>
+  <div class="page-wrap">
+    <header class="topbar">
+      <a href="/" class="brand brand-link" id="nav-home" data-route="/" aria-label="NEPSE Toolkit Home">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+            <path d="M4 16.5L9.5 11L13.5 14.5L20 7.5" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M15.5 7.5H20V12" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">NEPSE Toolkit</h1>
+          <p class="brand-sub">Trade settlement, book-closure adjustment, dividend &amp; WACC</p>
+        </div>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary sections">
+        <a href="/announcements" class="site-nav-btn" id="nav-announcements" data-route="/announcements" data-page="announcements">Announcements</a>
+        <a href="/calculator" class="site-nav-btn" id="nav-calculator" data-route="/calculator" data-page="calculator">Calculator</a>
+      </nav>
+
+      <button type="button" class="rates-trigger" id="open-rates-btn">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 16V12M12 8H12.01M21 12C21 16.9706 16.9706 21 12 21C7.02944 21 3 16.9706 3 12C3 7.02944 7.02944 3 12 3C16.9706 3 21 7.02944 21 12Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+        Fee Schedule
+      </button>
+    </header>
+
+    <main>
+      <!-- PAGE 0: HOME -->
+      <section id="page-home" class="page-section" aria-label="NEPSE Toolkit Overview">
+        <div class="panel home-hero">
+          <span class="home-eyebrow">Nepal Stock Exchange (NEPSE)</span>
+          <h2 class="home-heading">Fast NEPSE calculators &amp; corporate announcements in one place.</h2>
+          <p class="home-desc">
+            Compute exact broker commissions, SEBON fees, CDSC DP charges, capital gains tax, book-closure price adjustments, and WACC averaging - plus browse NEPSE dividend and right share announcements with live LTP updates.
+          </p>
+          <div class="home-actions">
+            <a href="/announcements" class="btn-primary home-cta" data-route="/announcements">Browse Announcements</a>
+            <a href="/calculator" class="btn-secondary home-cta" data-route="/calculator">Open Calculators</a>
+          </div>
+        </div>
+
+        <div class="home-grid">
+          <a href="/announcements" class="panel home-card" data-route="/announcements">
+            <span class="home-card-kicker">Announcements</span>
+            <h3>Latest Dividends &amp; Right Shares</h3>
+            <p>Filter Dividend or Right announcements, sort upcoming Book Close dates (Soon &amp; All Open), check live LTP, and pre-fill any calculator in one click.</p>
+          </a>
+
+          <a href="/calculator" class="panel home-card" data-route="/calculator">
+            <span class="home-card-kicker">Calculator</span>
+            <h3>Buy / Sell Settlement</h3>
+            <p>Full trade ledger with tiered NEPSE broker slabs, 0.015% SEBON fee, Rs 25 DP charge, 5% / 3.75% / 10% CGT, and exact break-even price.</p>
+          </a>
+
+          <a href="/calculator/adjustment" class="panel home-card" data-route="/calculator/adjustment">
+            <span class="home-card-kicker">Calculator</span>
+            <h3>Book-Closure Price Adjustment</h3>
+            <p>Calculate post-book-close adjusted prices for both Bonus shares and Right shares based on last traded price and paid-up value.</p>
+          </a>
+
+          <a href="/calculator/dividend" class="panel home-card" data-route="/calculator/dividend">
+            <span class="home-card-kicker">Calculator</span>
+            <h3>Dividend &amp; Tax Breakdown</h3>
+            <p>See bonus shares credited, gross cash dividend, 5% tax on both bonus and cash, and net receivable or tax shortfall payable.</p>
+          </a>
+
+          <a href="/calculator/averaging" class="panel home-card" data-route="/calculator/averaging">
+            <span class="home-card-kicker">Calculator</span>
+            <h3>Share Averaging (WACC)</h3>
+            <p>Combine secondary purchases with par-value bonus, right, or IPO lots to track total holdings and weighted average cost per share.</p>
+          </a>
+
+          <button type="button" class="panel home-card home-card-btn" id="home-open-rates-btn">
+            <span class="home-card-kicker">Reference</span>
+            <h3>NEPSE Fee &amp; Tax Schedule</h3>
+            <p>View current NEPSE commission slabs, SEBON fee, CDSC DP charges, CGT holding-period tiers, and dividend tax rules.</p>
+          </button>
+        </div>
+      </section>
+
+      <!-- PAGE 1: CALCULATOR -->
+      <section id="page-calculator" class="page-section" aria-label="NEPSE Calculators" hidden>
+        <nav class="tab-bar" role="tablist" aria-label="NEPSE calculators">
+          <button type="button" class="tab-item" id="tab-buysell" role="tab" aria-selected="true" aria-controls="panel-buysell" data-tab="buysell">Buy / Sell</button>
+          <button type="button" class="tab-item" id="tab-adjustment" role="tab" aria-selected="false" aria-controls="panel-adjustment" data-tab="adjustment">Price Adjustment</button>
+          <button type="button" class="tab-item" id="tab-dividend" role="tab" aria-selected="false" aria-controls="panel-dividend" data-tab="dividend">Dividend</button>
+          <button type="button" class="tab-item" id="tab-averaging" role="tab" aria-selected="false" aria-controls="panel-averaging" data-tab="averaging">Share Averaging</button>
+        </nav>
+      <!-- TAB 1: BUY / SELL -->
+      <section id="panel-buysell" class="tool-panel" role="tabpanel" aria-labelledby="tab-buysell">
+        <div class="workbench">
+          <section class="panel input-panel" aria-label="Buy or Sell inputs">
+            <div class="panel-head">
+              <div class="seg-switch" role="group" aria-label="Transaction side">
+                <button type="button" class="seg-btn active" data-buysell-mode="buy">Buy</button>
+                <button type="button" class="seg-btn" data-buysell-mode="sell">Sell</button>
+              </div>
+              <button type="button" class="text-reset" data-clear="buysell">Reset</button>
+            </div>
+
+            <form id="form-buysell" novalidate>
+              <div class="field-group">
+                <div class="field">
+                  <div class="field-top">
+                    <label for="bs-qty">Quantity (Kitta)</label>
+                    <div class="quick-chips" aria-label="Quick quantity presets">
+                      <button type="button" class="chip" data-qty-preset="10">10</button>
+                      <button type="button" class="chip" data-qty-preset="50">50</button>
+                      <button type="button" class="chip" data-qty-preset="100">100</button>
+                      <button type="button" class="chip" data-qty-preset="500">500</button>
+                    </div>
+                  </div>
+                  <input id="bs-qty" name="qty" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 100" required>
+                  <span class="field-error" data-error-for="qty" aria-live="polite"></span>
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label for="bs-price" id="bs-price-label">Buying Price</label>
+                    <span class="unit-tag">NPR / share</span>
+                  </div>
+                  <div class="input-prefix-wrap">
+                    <span class="prefix">Rs</span>
+                    <input id="bs-price" name="price" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" required>
+                  </div>
+                  <span class="field-error" data-error-for="price" aria-live="polite"></span>
+                </div>
+
+                <div id="sell-options" class="sell-section" hidden>
+                  <div class="field">
+                    <div class="field-top">
+                      <label for="bs-purchase-price" id="bs-purchase-label">Original Buy Price</label>
+                      <div class="mini-switch" role="group" aria-label="Cost basis type">
+                        <button type="button" class="mini-btn active" data-cost-mode="buy_price">Buy Price</button>
+                        <button type="button" class="mini-btn" data-cost-mode="wacc">WACC</button>
+                      </div>
+                    </div>
+                    <div class="input-prefix-wrap">
+                      <span class="prefix">Rs</span>
+                      <input id="bs-purchase-price" name="purchase_price" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00">
+                    </div>
+                    <span class="field-error" data-error-for="purchase_price" aria-live="polite"></span>
+                  </div>
+
+                  <div class="field">
+                    <div class="field-top">
+                      <span class="field-label">Capital Gains Tax Bracket</span>
+                    </div>
+                    <div class="tax-pills" role="group" aria-label="Capital gains tax bracket">
+                      <button type="button" class="tax-pill active" data-tax-bracket="short">
+                        <span class="tax-pill-title">≤ 365 days</span>
+                        <span class="tax-pill-rate">5% CGT</span>
+                      </button>
+                      <button type="button" class="tax-pill" data-tax-bracket="long">
+                        <span class="tax-pill-title">&gt; 365 days</span>
+                        <span class="tax-pill-rate">3.75% CGT</span>
+                      </button>
+                      <button type="button" class="tax-pill" data-tax-bracket="institutional">
+                        <span class="tax-pill-title">Institutional</span>
+                        <span class="tax-pill-rate">10% CGT</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="banner-error" id="error-banner-buysell" role="alert" hidden></div>
+
+              <button type="submit" class="btn-primary" id="submit-buysell">Calculate Buy Cost</button>
+            </form>
+          </section>
+
+          <section class="panel output-panel" id="result-buysell" aria-live="polite" aria-label="Buy or Sell calculation result"></section>
+        </div>
+      </section>
+
+      <!-- TAB 2: PRICE ADJUSTMENT -->
+      <section id="panel-adjustment" class="tool-panel" role="tabpanel" aria-labelledby="tab-adjustment" hidden>
+        <div class="workbench">
+          <section class="panel input-panel" aria-label="Price adjustment inputs">
+            <div class="panel-head">
+              <div class="seg-switch" role="group" aria-label="Adjustment type">
+                <button type="button" class="seg-btn active" data-adj-type="bonus">Bonus Share</button>
+                <button type="button" class="seg-btn" data-adj-type="right">Right Share</button>
+              </div>
+              <button type="button" class="text-reset" data-clear="adjustment">Reset</button>
+            </div>
+
+            <form id="form-adjustment" novalidate>
+              <div class="field-group">
+                <div class="field">
+                  <div class="field-top">
+                    <label for="adj-ltp">Pre-Book-Closure Price (LTP)</label>
+                    <span class="unit-tag">NPR</span>
+                  </div>
+                  <div class="input-prefix-wrap">
+                    <span class="prefix">Rs</span>
+                    <input id="adj-ltp" name="ltp" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00" required>
+                  </div>
+                  <span class="field-error" data-error-for="ltp" aria-live="polite"></span>
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label for="adj-percent" id="adj-percent-label">Bonus Share %</label>
+                    <span class="unit-tag">%</span>
+                  </div>
+                  <input id="adj-percent" name="percent" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 15" required>
+                  <span class="field-error" data-error-for="percent" aria-live="polite"></span>
+                </div>
+
+                <div class="field" id="adj-paidup-wrap" hidden>
+                  <div class="field-top">
+                    <label for="adj-paidup">Paid-Up Value</label>
+                    <span class="unit-tag">Default Rs 100</span>
+                  </div>
+                  <div class="input-prefix-wrap">
+                    <span class="prefix">Rs</span>
+                    <input id="adj-paidup" name="paid_up" type="text" inputmode="decimal" autocomplete="off" value="100">
+                  </div>
+                  <span class="field-error" data-error-for="paid_up" aria-live="polite"></span>
+                </div>
+              </div>
+
+              <div class="banner-error" id="error-banner-adjustment" role="alert" hidden></div>
+
+              <button type="submit" class="btn-primary" id="submit-adjustment">Calculate Adjusted Price</button>
+            </form>
+          </section>
+
+          <section class="panel output-panel" id="result-adjustment" aria-live="polite" aria-label="Price adjustment result"></section>
+        </div>
+      </section>
+
+      <!-- TAB 3: DIVIDEND -->
+      <section id="panel-dividend" class="tool-panel" role="tabpanel" aria-labelledby="tab-dividend" hidden>
+        <div class="workbench">
+          <section class="panel input-panel" aria-label="Dividend inputs">
+            <div class="panel-head">
+              <span class="panel-title">Dividend &amp; Tax</span>
+              <button type="button" class="text-reset" data-clear="dividend">Reset</button>
+            </div>
+
+            <form id="form-dividend" novalidate>
+              <div class="field-group">
+                <div class="field">
+                  <div class="field-top">
+                    <label for="div-qty">Quantity Held (Kitta)</label>
+                    <span class="unit-tag">Whole shares</span>
+                  </div>
+                  <input id="div-qty" name="qty" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 100" required>
+                  <span class="field-error" data-error-for="qty" aria-live="polite"></span>
+                </div>
+
+                <div class="two-up">
+                  <div class="field">
+                    <div class="field-top">
+                      <label for="div-bonus">Bonus Share %</label>
+                    </div>
+                    <input id="div-bonus" name="bonus_percent" type="text" inputmode="decimal" autocomplete="off" value="0" required>
+                    <span class="field-error" data-error-for="bonus_percent" aria-live="polite"></span>
+                  </div>
+
+                  <div class="field">
+                    <div class="field-top">
+                      <label for="div-cash">Cash Dividend %</label>
+                    </div>
+                    <input id="div-cash" name="cash_percent" type="text" inputmode="decimal" autocomplete="off" value="0" required>
+                    <span class="field-error" data-error-for="cash_percent" aria-live="polite"></span>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <div class="field-top">
+                    <label for="div-face">Par / Face Value</label>
+                    <span class="unit-tag">Standard Rs 100</span>
+                  </div>
+                  <div class="input-prefix-wrap">
+                    <span class="prefix">Rs</span>
+                    <input id="div-face" name="face_value" type="text" inputmode="decimal" autocomplete="off" value="100" required>
+                  </div>
+                  <span class="field-error" data-error-for="face_value" aria-live="polite"></span>
+                </div>
+              </div>
+
+              <div class="banner-error" id="error-banner-dividend" role="alert" hidden></div>
+
+              <button type="submit" class="btn-primary" id="submit-dividend">Calculate Dividend</button>
+            </form>
+          </section>
+
+          <section class="panel output-panel" id="result-dividend" aria-live="polite" aria-label="Dividend calculation result"></section>
+        </div>
+      </section>
+
+      <!-- TAB 4: SHARE AVERAGING -->
+      <section id="panel-averaging" class="tool-panel" role="tabpanel" aria-labelledby="tab-averaging" hidden>
+        <div class="workbench">
+          <section class="panel input-panel" aria-label="Share averaging lot history">
+            <div class="panel-head">
+              <span class="panel-title">Purchase Lots</span>
+              <div class="head-actions">
+                <button type="button" class="text-reset" data-clear="averaging">Reset</button>
+                <button type="button" class="btn-add-lot" id="btn-add-avg-row">+ Add Lot</button>
+              </div>
+            </div>
+
+            <form id="form-averaging" novalidate>
+              <div class="lot-table-head" aria-hidden="true">
+                <span>Type</span>
+                <span>Qty</span>
+                <span>Price (Rs)</span>
+                <span></span>
+              </div>
+              <div class="lot-list" id="avg-rows"></div>
+
+              <div class="banner-error" id="error-banner-averaging" role="alert" hidden></div>
+
+              <button type="submit" class="btn-primary" id="submit-averaging">Calculate WACC</button>
+            </form>
+          </section>
+
+          <section class="panel output-panel" id="result-averaging" aria-live="polite" aria-label="Average WACC result"></section>
+        </div>
+      </section>
+      </section>
+
+      <!-- PAGE 2: ANNOUNCEMENTS -->
+      <section id="page-announcements" class="page-section" aria-label="NEPSE Announcements" hidden>
+        <nav class="tab-bar" aria-label="Announcements sections">
+          <span class="tab-item active-static" aria-current="page">Latest Dividends</span>
+        </nav>
+
+        <section class="panel dividends-panel" aria-label="Latest announced NEPSE dividends">
+          <div class="dividends-head">
+            <div>
+              <h2 class="dividends-title">Latest Announced Dividends</h2>
+              <p class="dividends-meta" id="dividends-meta">Loading saved dividend announcements...</p>
+            </div>
+
+            <form class="reload-controls" id="form-dividends-reload" novalidate>
+              <input
+                id="div-reload-symbol"
+                class="symbol-input"
+                type="text"
+                autocomplete="off"
+                placeholder="Symbol (optional)"
+                aria-label="Optional stock symbol to reload live"
+              >
+              <button type="submit" class="btn-reload" id="btn-reload-dividends">Reload</button>
+            </form>
+          </div>
+
+          <div class="dividends-toolbar">
+            <input
+              id="div-filter-search"
+              class="search-input"
+              type="text"
+              autocomplete="off"
+              placeholder="Filter by symbol or company (e.g. NABIL, GVL)..."
+              aria-label="Filter dividend announcements"
+            >
+            <div class="seg-switch" role="group" aria-label="Filter by announcement type">
+              <button type="button" class="seg-btn active" data-div-filter="dividends">Dividend</button>
+              <button type="button" class="seg-btn" data-div-filter="right">Right</button>
+            </div>
+            <button type="button" class="mobile-sort-btn" data-sort-bookclose hidden>Book Close &#8597;</button>
+          </div>
+
+          <div class="banner-notice" id="dividends-notice" role="status" hidden></div>
+          <div class="banner-error" id="dividends-error" role="alert" hidden></div>
+
+          <div id="dividends-list" class="dividends-list" aria-live="polite"></div>
+
+          <p class="source-credit">
+            Data source: NEPSE (Nepal Stock Exchange), shared for personal, non-commercial informational use. Figures are proposed or AGM notices unless marked Approved.
+          </p>
+        </section>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <p>Estimates only based on standard NEPSE, SEBON, and CDSC fee rules - not investment or tax advice. Verify rates with your broker before trading.</p>
+    </footer>
+  </div>
+
+  <!-- FEE SCHEDULE MODAL -->
+  <dialog class="rates-dialog" id="rates-dialog" aria-labelledby="rates-dialog-title">
+    <div class="dialog-head">
+      <h2 id="rates-dialog-title">NEPSE Fee &amp; Tax Schedule</h2>
+      <button type="button" class="dialog-close" id="close-rates-btn" aria-label="Close fee schedule">✕</button>
+    </div>
+    <div class="dialog-body" id="rates-body">
+      Loading rate schedule…
+    </div>
+  </dialog>
+
+  <script src="/app.js?v=16" defer></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "dividends-morning": {
+      "schedule": "15 4 * * *",
+      "path": "/api/dividends/cron",
+      "requestMethod": "POST"
+    },
+    "dividends-evening": {
+      "schedule": "15 12 * * *",
+      "path": "/api/dividends/cron",
+      "requestMethod": "POST"
+    }
+  }
+}
+

@@ -1,0 +1,1257 @@
+"""Latest NEPSE dividends fetcher, smart parser, Vercel Blob persistence, and reload cooldown."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from nepalify import bs_to_ad
+from nepse_data_api import Nepse
+
+NPT_OFFSET = timezone(timedelta(hours=5, minutes=45))
+BLOB_PATHNAME = "dividends.json"
+RELOAD_COOLDOWN_SECONDS = 180  # 3 minutes cooldown between live NEPSE reloads
+DEFAULT_BATCH_SIZE = 25
+MAX_STORED_ITEMS = 250
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+LOCAL_CACHE_PATH = ROOT_DIR / ".cache" / "dividends.json"
+BUNDLED_DATA_PATH = Path(__file__).resolve().parent / "data" / "dividends.json"
+
+_SYMBOL_IN_HEADLINE_RE = re.compile(r"\[([A-Za-z]+)\]\s*$")
+_ALPHA_SYMBOL_RE = re.compile(r"^[A-Za-z]+$")
+_FY_RE = re.compile(r"Fiscal\s*Year\s*:\s*([0-9]{4}\s*[-/_]\s*[0-9]{2,4})", re.IGNORECASE)
+_HEADLINE_FY_RE = re.compile(
+    r"(?:FY|F\.?Y\.?)\s*[-:/]?\s*([0-9]{2,4}\s*[-/_]\s*[0-9]{2,4})|\b(8[0-9]\s*[-/_]\s*8[0-9])\b",
+    re.IGNORECASE,
+)
+_BOOK_CLOSE_RE = re.compile(
+    r"Book\s*Close\s*Date\s*:\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{4}|[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2})",
+    re.IGNORECASE,
+)
+_ANY_DATE_RE = re.compile(
+    r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+)
+_BC_OR_AGM_HEADLINE_RE = re.compile(r"book\s*clos(?:e|ure)|agm", re.IGNORECASE)
+_CASH_RE = re.compile(r"Cash\s*Dividend\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*%?", re.IGNORECASE)
+_BONUS_RE = re.compile(r"Bonus\s*Shares?\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*%?", re.IGNORECASE)
+_RIGHT_RE = re.compile(r"Right\s*Shares?\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*%?", re.IGNORECASE)
+_PER_SHARE_RE = re.compile(
+    r"\(?\s*(?:NPR|Rs\.?|रू\.?)?\s*(\d+(?:\.\d+)?)\s*(?:/-\s*)?(?:per\s+(?:equity\s+)?share)\s*\)?",
+    re.IGNORECASE,
+)
+_TEXT_CASH_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(?:cash|नगद)", re.IGNORECASE)
+_TEXT_BONUS_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(?:bonus|बोनस)", re.IGNORECASE)
+_TEXT_RIGHT_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(?:right|हकप्रद)", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _strip_html(raw: str | None) -> str:
+    """Remove HTML tags and collapse whitespace cleanly."""
+    if not raw:
+        return ""
+    text = _HTML_TAG_RE.sub(" ", raw)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def _split_datetime(raw: str | None) -> tuple[str | None, str | None]:
+    """Return (YYYY-MM-DD, HH:MM) from a NEPSE ISO timestamp."""
+    if not raw:
+        return None, None
+    val = str(raw).strip()
+    if not val:
+        return None, None
+    date_part = val.split("T", 1)[0]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_part):
+        date_part = _normalize_ad_or_bs_date(date_part) or date_part
+    time_part = None
+    if "T" in val:
+        hhmm = val.split("T", 1)[1][:5]
+        if re.match(r"^\d{2}:\d{2}$", hhmm) and hhmm != "00:00":
+            time_part = hhmm
+    return date_part, time_part
+
+
+def _normalize_ad_or_bs_date(raw: str | None) -> str | None:
+    """Parse AD or BS (207x/208x/209x) date strings into Gregorian YYYY-MM-DD."""
+    if not raw:
+        return None
+    clean = str(raw).strip().split("T", 1)[0]
+    if not clean:
+        return None
+
+    y: int | None = None
+    m: int | None = None
+    d: int | None = None
+
+    m_ymd = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$", clean)
+    if m_ymd:
+        y, m, d = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+    else:
+        m_mdy = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", clean)
+        if m_mdy:
+            m, d, y = int(m_mdy.group(1)), int(m_mdy.group(2)), int(m_mdy.group(3))
+
+    if y is None or m is None or d is None:
+        return None
+
+    # Bikram Sambat years (2070-2099) convert to Gregorian AD via nepalify
+    if 2070 <= y <= 2099:
+        try:
+            ad_y, ad_m, ad_d = bs_to_ad(y, m, d)
+            return date(ad_y, ad_m, ad_d).isoformat()
+        except Exception:
+            return None
+
+    try:
+        return date(y, m, d).isoformat()
+    except Exception:
+        return None
+
+
+def parse_and_validate_book_close(
+    bc_raw: str | None, ann_date_str: str | None
+) -> str | None:
+    """Parse book close date (AD or BS) and reject dates older than announcement date."""
+    bc_iso = _normalize_ad_or_bs_date(bc_raw)
+    if not bc_iso:
+        return None
+    if ann_date_str:
+        ann_iso = _normalize_ad_or_bs_date(ann_date_str)
+        if ann_iso and bc_iso < ann_iso:
+            return None
+    return bc_iso
+
+
+def calculate_last_trading_day(book_close_str: str | None) -> str | None:
+    """Return last NEPSE trading day (Sun-Thu) before book close date as YYYY-MM-DD."""
+    if not book_close_str:
+        return None
+    clean = str(book_close_str).strip().split("T", 1)[0]
+    try:
+        bc_date = date.fromisoformat(clean)
+    except ValueError:
+        return None
+
+    prev = bc_date - timedelta(days=1)
+    while prev.weekday() in (4, 5):  # Friday (4) and Saturday (5) are closed on NEPSE
+        prev -= timedelta(days=1)
+    return prev.isoformat()
+
+
+def _normalize_fy(raw: str | None) -> str | None:
+    """Normalize fiscal year like '2082/83', '82-83', or '2082_83' cleanly to '2082-2083'."""
+    if not raw:
+        return None
+    cleaned = raw.strip().replace("/", "-").replace("_", "-")
+    parts = [p.strip() for p in cleaned.split("-") if p.strip()]
+    if len(parts) == 2:
+        if len(parts[0]) == 2:
+            parts[0] = "20" + parts[0]
+        if len(parts[1]) == 2 and len(parts[0]) == 4:
+            parts[1] = parts[0][:2] + parts[1]
+    return "-".join(parts) if parts else cleaned
+
+
+def _extract_fy(headline: str, body: str) -> str | None:
+    """Extract fiscal year from body or headline."""
+    m = _FY_RE.search(body)
+    if m:
+        return _normalize_fy(m.group(1))
+    m_hl = _HEADLINE_FY_RE.search(f"{headline} {body}")
+    if m_hl:
+        return _normalize_fy(m_hl.group(1) or m_hl.group(2))
+    return None
+
+
+def _extract_bc_raw_from_news(cn: dict[str, Any]) -> str | None:
+    """Extract raw book close date string from structured notice or headline/body text."""
+    bc = cn.get("bookCloseNotice") or {}
+    agm = cn.get("agmNotice") or {}
+    bc_raw = bc.get("rightBookCloseDate") or bc.get("bookCloseDate") or agm.get("bookCloseDate")
+    if bc_raw:
+        return str(bc_raw)
+
+    headline = str(cn.get("newsHeadline") or "")
+    body = _strip_html(cn.get("newsBody"))
+    bc_m = _BOOK_CLOSE_RE.search(body)
+    if bc_m:
+        return bc_m.group(1)
+    if _BC_OR_AGM_HEADLINE_RE.search(headline):
+        dt_m = _ANY_DATE_RE.search(f"{headline} {body}")
+        if dt_m:
+            return dt_m.group(1)
+    return None
+
+
+def resolve_book_close_from_news(
+    records: list[dict[str, Any]],
+    news_entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach cycle-matched book_close_date from company_news/disclosures when missing."""
+    if not records or not news_entries:
+        return records
+
+    for rec in records:
+        if rec.get("book_close_date"):
+            continue
+        ann_str = rec.get("announcement_date")
+        try:
+            ann_d = date.fromisoformat(ann_str) if ann_str else None
+        except ValueError:
+            ann_d = None
+
+        rec_sym = str(rec.get("symbol") or "").upper()
+        for entry in news_entries:
+            cn = entry.get("companyNews") if "companyNews" in entry else entry
+            if not isinstance(cn, dict):
+                continue
+
+            # When scanning global disclosure feed, match the same symbol
+            sec = cn.get("security") or {}
+            entry_sym = str(sec.get("symbol") or "").strip().upper()
+            if not entry_sym:
+                hl_m = _SYMBOL_IN_HEADLINE_RE.search(str(cn.get("newsHeadline") or ""))
+                if hl_m:
+                    entry_sym = hl_m.group(1).upper()
+            if entry_sym and rec_sym and entry_sym != rec_sym:
+                continue
+
+            news_date_str, _ = _split_datetime(cn.get("addedDate"))
+            if news_date_str and ann_d:
+                try:
+                    news_d = date.fromisoformat(news_date_str)
+                    if news_d < ann_d - timedelta(days=5) or news_d > ann_d + timedelta(days=120):
+                        continue
+                except ValueError:
+                    pass
+
+            bc_raw = _extract_bc_raw_from_news(cn)
+            if not bc_raw:
+                continue
+
+            valid_bc = parse_and_validate_book_close(bc_raw, ann_str)
+            if valid_bc:
+                rec["book_close_date"] = valid_bc
+                _enrich_timing_and_ltp(rec)
+                break
+
+    return records
+
+
+def _to_float(value: Any) -> float:
+    """Convert nullable numeric values to float preserving full precision."""
+    if value is None or value == "":
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _extract_amounts_from_text(
+    text: str,
+) -> tuple[float, float, float, bool]:
+    """Extract (bonus_pct, cash_val, right_pct, cash_is_per_share) from NEPSE notice text."""
+    bonus = 0.0
+    cash = 0.0
+    right = 0.0
+    cash_is_per_share = False
+
+    m_per_share = _PER_SHARE_RE.search(text)
+    if m_per_share:
+        cash = _to_float(m_per_share.group(1))
+        cash_is_per_share = cash > 0
+    else:
+        m_cash = _TEXT_CASH_PCT_RE.search(text)
+        if m_cash:
+            cash = _to_float(m_cash.group(1))
+
+    m_bonus = _TEXT_BONUS_PCT_RE.search(text)
+    if m_bonus:
+        bonus = _to_float(m_bonus.group(1))
+
+    m_right = _TEXT_RIGHT_PCT_RE.search(text)
+    if m_right:
+        right = _to_float(m_right.group(1))
+
+    return bonus, cash, right, cash_is_per_share
+
+
+def _enrich_timing_and_ltp(
+    item: dict[str, Any], ltp_map: dict[str, float] | None = None
+) -> dict[str, Any]:
+    """Compute last_trading_day from book_close_date and attach LTP if available."""
+    bc = item.get("book_close_date")
+    item["last_trading_day"] = calculate_last_trading_day(bc) if bc else None
+    if isinstance(ltp_map, dict):
+        sym = str(item.get("symbol") or "").upper()
+        ltp_val = ltp_map.get(sym)
+        if ltp_val and ltp_val > 0:
+            item["ltp"] = round(float(ltp_val), 2)
+    item.setdefault("ltp", None)
+    item.setdefault("cash_is_per_share", False)
+    item.setdefault("announcement_time", None)
+    return item
+
+
+def parse_disclosure_item(
+    item: dict[str, Any],
+    company_map: dict[str, str],
+    ltp_map: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """Parse one item from NEPSE /api/nots/news/companies/disclosure into a dividend/right record."""
+    headline = str(item.get("newsHeadline") or "").strip()
+    body = _strip_html(item.get("newsBody"))
+    combined = f"{headline}\n{body}"
+    lower_combined = combined.lower()
+
+    if not any(
+        kw in lower_combined
+        for kw in ("dividend", "bonus", "cash", "right", "book close", "agm", "per equity share", "per share")
+    ):
+        return None
+
+    sec = item.get("security") or {}
+    symbol = str(sec.get("symbol") or "").strip().upper()
+    if not symbol:
+        match = _SYMBOL_IN_HEADLINE_RE.search(headline)
+        if match:
+            symbol = match.group(1).upper()
+    if not symbol or not _ALPHA_SYMBOL_RE.match(symbol):
+        return None
+
+    bonus_m = _BONUS_RE.search(body)
+    cash_m = _CASH_RE.search(body)
+    right_m = _RIGHT_RE.search(body)
+    bc_m = _BOOK_CLOSE_RE.search(body)
+    fy = _extract_fy(headline, body)
+
+    bonus = _to_float(bonus_m.group(1)) if bonus_m else 0.0
+    cash = _to_float(cash_m.group(1)) if cash_m else 0.0
+    right = _to_float(right_m.group(1)) if right_m else 0.0
+    cash_is_per_share = False
+
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(combined)
+    elif cash == 0.0 and _PER_SHARE_RE.search(combined):
+        _, cash_ps, _, is_ps = _extract_amounts_from_text(combined)
+        if is_ps:
+            cash = cash_ps
+            cash_is_per_share = True
+
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        return None
+
+    ann_date, ann_time = _split_datetime(item.get("addedDate"))
+    book_close_date = parse_and_validate_book_close(
+        bc_m.group(1) if bc_m else None, ann_date
+    )
+
+    is_agm = "agm" in lower_combined or "annual general meeting" in lower_combined
+    status = "agm_notice" if is_agm else "proposed"
+    status_label = "AGM Notice" if is_agm else "Proposed"
+
+    record = {
+        "symbol": symbol,
+        "company_name": sec.get("securityName") or company_map.get(symbol) or symbol,
+        "fiscal_year": fy,
+        "bonus_percent": bonus,
+        "cash_percent": cash,
+        "cash_is_per_share": cash_is_per_share,
+        "right_percent": right,
+        "book_close_date": book_close_date,
+        "last_trading_day": None,
+        "announcement_date": ann_date,
+        "announcement_time": ann_time,
+        "ltp": None,
+        "status": status,
+        "status_label": status_label,
+        "source_kind": "disclosure",
+        "headline": headline,
+        "is_live": False,
+    }
+    return _enrich_timing_and_ltp(record, ltp_map)
+
+
+def parse_dividend_notice(
+    symbol: str,
+    company_name: str,
+    notice: dict[str, Any],
+    ltp_map: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """Parse one item from NEPSE /api/nots/application/dividend/{security_id}."""
+    cn = notice.get("companyNews") or {}
+    dn = cn.get("dividendsNotice") or {}
+    if not dn:
+        return None
+
+    headline = str(cn.get("newsHeadline") or "").strip()
+    body = _strip_html(cn.get("newsBody"))
+    bonus = _to_float(dn.get("bonusShare"))
+    cash = _to_float(dn.get("cashDividend"))
+    right = _to_float(dn.get("rightShare"))
+    cash_is_per_share = False
+
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        return None
+
+    fy_obj = dn.get("financialYear") or {}
+    fy = _normalize_fy(fy_obj.get("fyNameNepali") or fy_obj.get("fyName")) or _extract_fy(headline, body)
+    ann_date, ann_time = _split_datetime(cn.get("addedDate"))
+
+    bc = cn.get("bookCloseNotice") or {}
+    agm = cn.get("agmNotice") or {}
+    bc_raw = bc.get("rightBookCloseDate") or bc.get("bookCloseDate") or agm.get("bookCloseDate")
+    book_close = parse_and_validate_book_close(bc_raw, ann_date)
+
+    record = {
+        "symbol": symbol.upper(),
+        "company_name": company_name or symbol.upper(),
+        "fiscal_year": fy,
+        "bonus_percent": bonus,
+        "cash_percent": cash,
+        "cash_is_per_share": cash_is_per_share,
+        "right_percent": right,
+        "book_close_date": book_close,
+        "last_trading_day": None,
+        "announcement_date": ann_date,
+        "announcement_time": ann_time,
+        "ltp": None,
+        "status": "proposed",
+        "status_label": "Proposed",
+        "source_kind": "dividend",
+        "headline": headline,
+        "is_live": False,
+    }
+    return _enrich_timing_and_ltp(record, ltp_map)
+
+
+def parse_agm_notice(
+    symbol: str,
+    company_name: str,
+    notice: dict[str, Any],
+    ltp_map: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """Parse one item from NEPSE /api/nots/application/agm/{security_id}."""
+    cn = notice.get("companyNews") or {}
+    agm = cn.get("agmNotice") or {}
+    if not agm:
+        return None
+
+    headline = str(cn.get("newsHeadline") or "").strip()
+    body = _strip_html(cn.get("newsBody"))
+    bonus = _to_float(agm.get("bonusShare"))
+    cash = _to_float(agm.get("cashDividend"))
+    right = _to_float(agm.get("rightShare"))
+    cash_is_per_share = False
+
+    if right == 0.0:
+        right_m = _RIGHT_RE.search(body)
+        if right_m:
+            right = _to_float(right_m.group(1))
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        return None
+
+    ann_date, ann_time = _split_datetime(cn.get("addedDate"))
+    book_close = parse_and_validate_book_close(agm.get("bookCloseDate"), ann_date)
+    fy = _extract_fy(headline, body)
+
+    record = {
+        "symbol": symbol.upper(),
+        "company_name": company_name or symbol.upper(),
+        "fiscal_year": fy,
+        "bonus_percent": bonus,
+        "cash_percent": cash,
+        "cash_is_per_share": cash_is_per_share,
+        "right_percent": right,
+        "book_close_date": book_close,
+        "last_trading_day": None,
+        "announcement_date": ann_date,
+        "announcement_time": ann_time,
+        "ltp": None,
+        "status": "agm_notice",
+        "status_label": "AGM Notice",
+        "source_kind": "agm",
+        "headline": headline,
+        "is_live": False,
+    }
+    return _enrich_timing_and_ltp(record, ltp_map)
+
+
+def parse_company_news_item(
+    symbol: str,
+    company_name: str,
+    news_entry: dict[str, Any],
+    ltp_map: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """Parse book-close or right/dividend notices from /api/nots/application/company-news/{id}."""
+    cn = news_entry.get("companyNews") or {}
+    if not cn:
+        return None
+
+    headline = str(cn.get("newsHeadline") or "").strip()
+    body = _strip_html(cn.get("newsBody"))
+    bc = cn.get("bookCloseNotice") or {}
+    agm = cn.get("agmNotice") or {}
+
+    if not bc and not agm and not _BC_OR_AGM_HEADLINE_RE.search(headline):
+        return None
+
+    ann_date, ann_time = _split_datetime(cn.get("addedDate"))
+    bc_raw = _extract_bc_raw_from_news(cn)
+    book_close = parse_and_validate_book_close(bc_raw, ann_date)
+
+    bonus = _to_float(bc.get("bonusShare") or agm.get("bonusShare"))
+    cash = _to_float(bc.get("cashDividend") or agm.get("cashDividend"))
+    right = _to_float(bc.get("rightShare") or agm.get("rightShare"))
+    cash_is_per_share = False
+
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        return None
+
+    fy = _extract_fy(headline, body)
+    is_agm = bool(agm) or "agm" in headline.lower()
+
+    record = {
+        "symbol": symbol.upper(),
+        "company_name": company_name or symbol.upper(),
+        "fiscal_year": fy,
+        "bonus_percent": bonus,
+        "cash_percent": cash,
+        "cash_is_per_share": cash_is_per_share,
+        "right_percent": right,
+        "book_close_date": book_close,
+        "last_trading_day": None,
+        "announcement_date": ann_date,
+        "announcement_time": ann_time,
+        "ltp": None,
+        "status": "agm_notice" if is_agm else "proposed",
+        "status_label": "AGM Notice" if is_agm else "Proposed",
+        "source_kind": "company_news",
+        "headline": headline,
+        "is_live": False,
+    }
+    return _enrich_timing_and_ltp(record, ltp_map)
+
+
+def parse_corporate_action(
+    symbol: str,
+    company_name: str,
+    action: dict[str, Any],
+    ltp_map: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """Parse one item from NEPSE /api/nots/security/corporate-actions/{security_id}."""
+    bonus = _to_float(action.get("bonusPercentage"))
+    cash = _to_float(action.get("cashDividend"))
+    right = _to_float(action.get("rightPercentage"))
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        return None
+
+    active_status = str(action.get("activeStatus") or "").upper()
+    is_approved = "APPROVED" in active_status
+    ann_date, ann_time = _split_datetime(action.get("submittedDate"))
+
+    record = {
+        "symbol": symbol.upper(),
+        "company_name": company_name or symbol.upper(),
+        "fiscal_year": _normalize_fy(action.get("fiscalYear")),
+        "bonus_percent": bonus,
+        "cash_percent": cash,
+        "cash_is_per_share": False,
+        "right_percent": right,
+        "book_close_date": None,
+        "last_trading_day": None,
+        "announcement_date": ann_date,
+        "announcement_time": ann_time,
+        "ltp": None,
+        "status": "approved" if is_approved else "proposed",
+        "status_label": "Approved" if is_approved else "Proposed",
+        "source_kind": "corporate_action",
+        "headline": None,
+        "is_live": False,
+    }
+    return _enrich_timing_and_ltp(record, ltp_map)
+
+
+def _record_key(item: dict[str, Any]) -> str:
+    """Build a stable deduplication key per symbol and fiscal year (or announcement)."""
+    symbol = str(item.get("symbol") or "").upper()
+    fy = item.get("fiscal_year")
+    if fy:
+        return f"{symbol}:{fy}"
+    ann = item.get("announcement_date") or ""
+    return (
+        f"{symbol}:{ann}:{item.get('bonus_percent', 0)}:"
+        f"{item.get('cash_percent', 0)}:{item.get('right_percent', 0)}"
+    )
+
+
+def _find_matching_key(
+    merged: dict[str, dict[str, Any]], item: dict[str, Any]
+) -> str:
+    """Match by (symbol, fiscal_year), or attach fy-less book-close/right notice to matching pcts."""
+    exact = _record_key(item)
+    if exact in merged:
+        # Keep separate if one is a pure right issue and the other is pure dividend in same FY
+        prev = merged[exact]
+        prev_is_right_only = (
+            _to_float(prev.get("right_percent")) > 0
+            and _to_float(prev.get("bonus_percent")) == 0
+            and _to_float(prev.get("cash_percent")) == 0
+        )
+        new_is_right_only = (
+            _to_float(item.get("right_percent")) > 0
+            and _to_float(item.get("bonus_percent")) == 0
+            and _to_float(item.get("cash_percent")) == 0
+        )
+        if prev_is_right_only != new_is_right_only:
+            return f"{exact}:right" if new_is_right_only else exact
+        return exact
+
+    symbol = str(item.get("symbol") or "").upper()
+    fy = item.get("fiscal_year")
+    pcts = (
+        _to_float(item.get("bonus_percent")),
+        _to_float(item.get("cash_percent")),
+        _to_float(item.get("right_percent")),
+    )
+
+    if not fy:
+        for k, existing in merged.items():
+            if existing.get("symbol") != symbol:
+                continue
+            ex_pcts = (
+                _to_float(existing.get("bonus_percent")),
+                _to_float(existing.get("cash_percent")),
+                _to_float(existing.get("right_percent")),
+            )
+            if ex_pcts == pcts:
+                return k
+    else:
+        for k, existing in list(merged.items()):
+            if existing.get("symbol") != symbol or existing.get("fiscal_year"):
+                continue
+            ex_pcts = (
+                _to_float(existing.get("bonus_percent")),
+                _to_float(existing.get("cash_percent")),
+                _to_float(existing.get("right_percent")),
+            )
+            if ex_pcts == pcts:
+                merged[exact] = merged.pop(k)
+                merged[exact]["fiscal_year"] = fy
+                return exact
+
+    return exact
+
+
+_STATUS_RANK = {"proposed": 1, "agm_notice": 2, "approved": 3}
+
+
+def _merge_one(
+    merged: dict[str, dict[str, Any]],
+    raw: dict[str, Any],
+    *,
+    mark_live: bool,
+    ltp_map: dict[str, float] | None = None,
+) -> None:
+    """Insert or enrich a single normalized dividend record inside merged map."""
+    item = dict(raw)
+    if mark_live:
+        item["is_live"] = True
+    key = _find_matching_key(merged, item)
+    prev = merged.get(key)
+    if not prev:
+        merged[key] = _enrich_timing_and_ltp(item, ltp_map)
+        return
+
+    combined = dict(prev)
+    if item.get("company_name") and item["company_name"] != item["symbol"]:
+        combined["company_name"] = item["company_name"]
+
+    for pct_field in ("bonus_percent", "cash_percent", "right_percent"):
+        new_val = _to_float(item.get(pct_field))
+        old_val = _to_float(prev.get(pct_field))
+        if new_val > 0 and (old_val == 0 or item.get("source_kind") != "corporate_action"):
+            combined[pct_field] = new_val
+
+    if item.get("cash_is_per_share"):
+        combined["cash_is_per_share"] = True
+
+    if item.get("book_close_date"):
+        # Only attach book close if valid relative to combined announcement date
+        valid_bc = parse_and_validate_book_close(
+            item["book_close_date"], combined.get("announcement_date")
+        )
+        if valid_bc:
+            combined["book_close_date"] = valid_bc
+
+    if item.get("announcement_date"):
+        prev_dt = (prev.get("announcement_date") or "", prev.get("announcement_time") or "")
+        new_dt = (item.get("announcement_date") or "", item.get("announcement_time") or "")
+        if not prev.get("announcement_date") or new_dt > prev_dt:
+            combined["announcement_date"] = item["announcement_date"]
+            combined["announcement_time"] = item.get("announcement_time")
+
+    if item.get("ltp") and float(item["ltp"]) > 0:
+        combined["ltp"] = item["ltp"]
+
+    if item.get("headline") and not combined.get("headline"):
+        combined["headline"] = item["headline"]
+
+    prev_rank = _STATUS_RANK.get(prev.get("status", "proposed"), 1)
+    new_rank = _STATUS_RANK.get(item.get("status", "proposed"), 1)
+    if new_rank >= prev_rank:
+        combined["status"] = item.get("status", "proposed")
+        combined["status_label"] = item.get("status_label", "Proposed")
+
+    if mark_live:
+        combined["is_live"] = True
+    merged[key] = _enrich_timing_and_ltp(combined, ltp_map)
+
+
+def merge_announcements(
+    existing: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+    *,
+    mark_live: bool = False,
+    ltp_map: dict[str, float] | None = None,
+    max_items: int = MAX_STORED_ITEMS,
+) -> list[dict[str, Any]]:
+    """Merge dividend announcements without duplicates and sort newest first."""
+    merged: dict[str, dict[str, Any]] = {}
+
+    for raw_existing in existing:
+        copy = dict(raw_existing)
+        copy["is_live"] = False
+        _merge_one(merged, copy, mark_live=False, ltp_map=ltp_map)
+
+    for raw in incoming:
+        _merge_one(merged, raw, mark_live=mark_live, ltp_map=ltp_map)
+
+    sorted_items = sorted(
+        merged.values(),
+        key=lambda x: (
+            x.get("announcement_date") or "",
+            x.get("announcement_time") or "",
+            x.get("book_close_date") or "",
+            x.get("fiscal_year") or "",
+            x.get("symbol") or "",
+        ),
+        reverse=True,
+    )
+    return sorted_items[:max_items]
+
+
+def _blob_configured() -> bool:
+    """Return True when Vercel Blob credentials are present in the environment."""
+    return bool(
+        os.environ.get("BLOB_READ_WRITE_TOKEN")
+        or os.environ.get("VERCEL_BLOB_READ_WRITE_TOKEN")
+        or (os.environ.get("BLOB_STORE_ID") and os.environ.get("VERCEL_OIDC_TOKEN"))
+    )
+
+
+def _load_bundled_snapshot() -> dict[str, Any]:
+    """Load bundled NEPSE announcements dataset when Blob or local cache is not yet initialized."""
+    if BUNDLED_DATA_PATH.exists():
+        try:
+            data = json.loads(BUNDLED_DATA_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("items"), list):
+                data.setdefault("source", "nepse_saved")
+                return data
+        except Exception:
+            pass
+    return {
+        "last_updated": None,
+        "batch_cursor": 0,
+        "total_companies": 0,
+        "source": "empty",
+        "items": [],
+    }
+
+
+class DividendStore:
+    """Read/write dividends.json using Vercel Blob in prod or local JSON cache in dev."""
+
+    def __init__(self, cache_ttl_seconds: int = 60) -> None:
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self._memory_snapshot: dict[str, Any] | None = None
+        self._memory_expires_at: float = 0.0
+        self._resolved_access: str | None = os.environ.get("BLOB_ACCESS")
+
+    def invalidate_memory_cache(self) -> None:
+        self._memory_snapshot = None
+        self._memory_expires_at = 0.0
+
+    async def load(self) -> dict[str, Any]:
+        """Load saved dividends.json without calling NEPSE."""
+        now = time.monotonic()
+        if self._memory_snapshot is not None and now < self._memory_expires_at:
+            return self._memory_snapshot
+
+        data: dict[str, Any] | None = None
+        if _blob_configured():
+            data = await self._load_from_blob()
+
+        if data is None and LOCAL_CACHE_PATH.exists():
+            try:
+                parsed = json.loads(LOCAL_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                    parsed["source"] = "local_cache"
+                    data = parsed
+            except Exception:
+                data = None
+
+        if data is None:
+            data = _load_bundled_snapshot()
+
+        self._memory_snapshot = data
+        self._memory_expires_at = now + self.cache_ttl_seconds
+        return data
+
+    async def save(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Persist updated dividends.json to Vercel Blob (or local cache in dev)."""
+        clean_items = [
+            {k: v for k, v in item.items() if k != "is_live"}
+            for item in snapshot.get("items", [])
+        ]
+        payload = {
+            "last_updated": snapshot.get("last_updated") or utc_now_iso(),
+            "batch_cursor": int(snapshot.get("batch_cursor", 0)),
+            "total_companies": int(snapshot.get("total_companies", 0)),
+            "items": clean_items,
+        }
+        raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+        if _blob_configured():
+            await self._save_to_blob(raw_bytes)
+            payload["source"] = "vercel_blob"
+        else:
+            LOCAL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            LOCAL_CACHE_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            payload["source"] = "local_cache"
+
+        self._memory_snapshot = payload
+        self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
+        return payload
+
+    async def _load_from_blob(self) -> dict[str, Any] | None:
+        from vercel import blob
+        from vercel.blob.errors import BlobAccessError, BlobNotFoundError
+
+        access_order = (
+            [self._resolved_access]
+            if self._resolved_access in ("public", "private")
+            else ["public", "private"]
+        )
+        for access in access_order:
+            try:
+                res = await blob.get_blob(BLOB_PATHNAME, access=access)  # type: ignore[arg-type]
+                self._resolved_access = access
+                parsed = json.loads(res.body.decode("utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                    parsed["source"] = "vercel_blob"
+                    return parsed
+                return None
+            except BlobNotFoundError:
+                return None
+            except BlobAccessError:
+                continue
+            except Exception:
+                return None
+        return None
+
+    async def _save_to_blob(self, body: bytes) -> None:
+        from vercel import blob
+        from vercel.blob.errors import BlobAccessError
+
+        access_order = (
+            [self._resolved_access]
+            if self._resolved_access in ("public", "private")
+            else ["public", "private"]
+        )
+        last_err: Exception | None = None
+        for access in access_order:
+            try:
+                await blob.put_blob(
+                    BLOB_PATHNAME,
+                    body,
+                    access=access,  # type: ignore[arg-type]
+                    content_type="application/json",
+                    add_random_suffix=False,
+                    allow_overwrite=True,
+                )
+                self._resolved_access = access
+                return
+            except BlobAccessError as exc:
+                last_err = exc
+                continue
+        if last_err is not None:
+            raise last_err
+
+
+class NepseDividendFetcher:
+    """Fetches NEPSE disclosures, LTPs, and per-company dividend/AGM/news/corporate actions."""
+
+    def _init_session_metadata(
+        self,
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, int], list[str], dict[str, float]]:
+        nepse = Nepse()
+        headers = nepse._get_auth_headers()
+        comp_list = nepse.get_company_list()
+        sec_list = nepse.get_security_list()
+
+        ltp_map: dict[str, float] = {}
+        try:
+            for item in nepse.get_today_price() or []:
+                sym = str(item.get("symbol") or "").strip().upper()
+                if sym:
+                    price = (
+                        item.get("lastUpdatedPrice")
+                        or item.get("closePrice")
+                        or item.get("previousDayClosePrice")
+                        or 0
+                    )
+                    if price:
+                        ltp_map[sym] = float(price)
+        except Exception:
+            pass
+
+        company_map = {
+            str(c["symbol"]).upper(): str(c.get("companyName") or c["symbol"])
+            for c in comp_list
+            if c.get("symbol")
+        }
+        sec_id_map = {
+            str(s["symbol"]).upper(): int(s["id"])
+            for s in sec_list
+            if s.get("symbol") and s.get("id") is not None
+        }
+        # Alpha-only equity tickers (exclude debentures/bonds with digits)
+        active_eq = sorted(
+            {
+                str(c["symbol"]).upper()
+                for c in comp_list
+                if c.get("instrumentType") == "Equity"
+                and c.get("status") == "A"
+                and _ALPHA_SYMBOL_RE.match(str(c["symbol"]).strip())
+            }
+            & {
+                str(s["symbol"]).upper()
+                for s in sec_list
+                if s.get("activeStatus") == "A"
+            }
+        )
+        return headers, company_map, sec_id_map, active_eq, ltp_map
+
+    async def _get_json(self, session: aiohttp.ClientSession, url: str) -> Any:
+        for attempt in range(2):
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        return await resp.json()
+                    return []
+            except Exception:
+                if attempt == 1:
+                    raise
+                await asyncio.sleep(0.25)
+        return []
+
+    async def _fetch_company_records(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        sec_id: int,
+        company_name: str,
+        ltp_map: dict[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        base = Nepse.BASE_URL
+        divs_raw, agms_raw, news_raw, cas_raw = await asyncio.gather(
+            self._get_json(session, f"{base}/api/nots/application/dividend/{sec_id}"),
+            self._get_json(session, f"{base}/api/nots/application/agm/{sec_id}"),
+            self._get_json(session, f"{base}/api/nots/application/company-news/{sec_id}"),
+            self._get_json(session, f"{base}/api/nots/security/corporate-actions/{sec_id}"),
+        )
+
+        items: list[dict[str, Any]] = []
+        if isinstance(divs_raw, list):
+            for entry in divs_raw[:3]:
+                parsed = parse_dividend_notice(symbol, company_name, entry, ltp_map)
+                if parsed:
+                    items.append(parsed)
+        if isinstance(agms_raw, list):
+            for entry in agms_raw[:3]:
+                parsed = parse_agm_notice(symbol, company_name, entry, ltp_map)
+                if parsed:
+                    items.append(parsed)
+        if isinstance(news_raw, list):
+            for entry in news_raw[:10]:
+                parsed = parse_company_news_item(symbol, company_name, entry, ltp_map)
+                if parsed:
+                    items.append(parsed)
+        if isinstance(cas_raw, list):
+            for entry in cas_raw[:3]:
+                parsed = parse_corporate_action(symbol, company_name, entry, ltp_map)
+                if parsed:
+                    items.append(parsed)
+        if isinstance(news_raw, list) and items:
+            resolve_book_close_from_news(items, news_raw)
+        return items
+
+    async def fetch_disclosures(
+        self,
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[str, str],
+        dict[str, int],
+        list[str],
+        dict[str, str],
+        dict[str, float],
+        list[dict[str, Any]],
+    ]:
+        """Fetch the 1-call NEPSE company disclosure feed plus today's LTPs (~0.5s)."""
+        headers, company_map, sec_id_map, active_eq, ltp_map = await asyncio.to_thread(
+            self._init_session_metadata
+        )
+        connector = aiohttp.TCPConnector(ssl=False, limit=8)
+        async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
+            disc = await self._get_json(
+                session, f"{Nepse.BASE_URL}/api/nots/news/companies/disclosure"
+            )
+
+        items: list[dict[str, Any]] = []
+        raw_disclosures: list[dict[str, Any]] = []
+        if isinstance(disc, dict):
+            raw_disclosures = list(disc.get("companyNews") or [])
+            for entry in raw_disclosures:
+                parsed = parse_disclosure_item(entry, company_map, ltp_map)
+                if parsed:
+                    items.append(parsed)
+            if items and raw_disclosures:
+                resolve_book_close_from_news(items, raw_disclosures)
+
+        return items, company_map, sec_id_map, active_eq, headers, ltp_map, raw_disclosures
+
+    async def fetch_symbol(self, symbol: str) -> tuple[list[dict[str, Any]], dict[str, float]]:
+        """Fetch live dividend, AGM, company_news, and corporate action records for one company."""
+        sym = symbol.strip().upper()
+        headers, company_map, sec_id_map, _, ltp_map = await asyncio.to_thread(
+            self._init_session_metadata
+        )
+        sec_id = sec_id_map.get(sym)
+        if not sec_id:
+            raise ValueError(f"Symbol '{sym}' was not found in NEPSE security list.")
+
+        connector = aiohttp.TCPConnector(ssl=False, limit=4)
+        async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
+            items = await self._fetch_company_records(
+                session, sym, sec_id, company_map.get(sym, sym), ltp_map
+            )
+        return items, ltp_map
+
+    async def fetch_batch(
+        self, cursor: int = 0, batch_size: int = DEFAULT_BATCH_SIZE
+    ) -> dict[str, Any]:
+        """Fetch latest disclosures plus a rotating batch of active alpha-only Equity companies."""
+        disc_items, company_map, sec_id_map, active_eq, headers, ltp_map, raw_disclosures = (
+            await self.fetch_disclosures()
+        )
+        total = len(active_eq)
+        if total == 0:
+            return {
+                "items": disc_items,
+                "ltp_map": ltp_map,
+                "next_cursor": 0,
+                "total_companies": 0,
+                "errors": 0,
+            }
+
+        start = cursor % total
+        end = start + batch_size
+        if end <= total:
+            batch_syms = active_eq[start:end]
+        else:
+            batch_syms = active_eq[start:] + active_eq[: end - total]
+        next_cursor = end % total
+
+        connector = aiohttp.TCPConnector(ssl=False, limit=8)
+        sem = asyncio.Semaphore(5)
+        batch_items: list[dict[str, Any]] = list(disc_items)
+        errors = 0
+
+        async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
+            async def run_one(sym: str) -> list[dict[str, Any]]:
+                nonlocal errors
+                sec_id = sec_id_map.get(sym)
+                if not sec_id:
+                    return []
+                async with sem:
+                    try:
+                        return await self._fetch_company_records(
+                            session, sym, sec_id, company_map.get(sym, sym), ltp_map
+                        )
+                    except Exception:
+                        errors += 1
+                        return []
+
+            results = await asyncio.gather(*(run_one(s) for s in batch_syms))
+            for r in results:
+                batch_items.extend(r)
+
+        return {
+            "items": batch_items,
+            "raw_disclosures": raw_disclosures,
+            "ltp_map": ltp_map,
+            "next_cursor": next_cursor,
+            "total_companies": total,
+            "errors": errors,
+        }
+
+
+class ReloadCooldownError(Exception):
+    """Raised when live NEPSE reload is requested before cooldown expires."""
+
+    def __init__(self, remaining_seconds: int) -> None:
+        self.remaining_seconds = remaining_seconds
+        super().__init__(
+            f"Please wait {remaining_seconds} seconds before reloading live NEPSE data."
+        )
+
+
+class DividendService:
+    """Coordinates saved reads, scheduled updates, and cooldown-protected live reloads."""
+
+    def __init__(
+        self,
+        store: DividendStore | None = None,
+        fetcher: NepseDividendFetcher | None = None,
+        cooldown_seconds: int = RELOAD_COOLDOWN_SECONDS,
+    ) -> None:
+        self.store = store or DividendStore()
+        self.fetcher = fetcher or NepseDividendFetcher()
+        self.cooldown_seconds = cooldown_seconds
+        self._last_reload_monotonic: float | None = None
+
+    def cooldown_remaining(self) -> int:
+        """Return remaining cooldown seconds (0 when reload is allowed)."""
+        if self._last_reload_monotonic is None:
+            return 0
+        elapsed = time.monotonic() - self._last_reload_monotonic
+        remaining = int(self.cooldown_seconds - elapsed)
+        return max(0, remaining)
+
+    async def get_saved_dividends(self) -> dict[str, Any]:
+        """Return saved dividends without touching NEPSE."""
+        data = await self.store.load()
+        return {
+            "last_updated": data.get("last_updated"),
+            "reloaded_at": None,
+            "source": data.get("source", "nepse_saved"),
+            "cooldown_seconds": self.cooldown_seconds,
+            "cooldown_remaining_seconds": self.cooldown_remaining(),
+            "total_companies": data.get("total_companies", 0),
+            "items": data.get("items", []),
+        }
+
+    async def reload_live(self, symbol: str | None = None) -> dict[str, Any]:
+        """Fetch live NEPSE data with cooldown without modifying saved Blob storage."""
+        clean_symbol = symbol.strip().upper() if symbol and symbol.strip() else None
+        if clean_symbol and not _ALPHA_SYMBOL_RE.match(clean_symbol):
+            raise ValueError("Stock symbol must contain letters only (e.g. NABIL, UNL, NICA).")
+
+        remaining = self.cooldown_remaining()
+        if remaining > 0:
+            raise ReloadCooldownError(remaining)
+
+        saved = await self.store.load()
+        existing_items = saved.get("items", [])
+
+        # Reserve cooldown before upstream call to prevent burst retries
+        self._last_reload_monotonic = time.monotonic()
+
+        ltp_map: dict[str, float] | None = None
+        raw_disclosures: list[dict[str, Any]] = []
+        if clean_symbol:
+            fresh, ltp_map = await self.fetcher.fetch_symbol(clean_symbol)
+        else:
+            disc_res = await self.fetcher.fetch_disclosures()
+            fresh = disc_res[0]
+            if len(disc_res) >= 6:
+                ltp_map = disc_res[5]
+            if len(disc_res) >= 7:
+                raw_disclosures = disc_res[6]
+
+        merged = merge_announcements(
+            existing_items, fresh, mark_live=True, ltp_map=ltp_map
+        )
+        if raw_disclosures:
+            resolve_book_close_from_news(merged, raw_disclosures)
+        return {
+            "last_updated": saved.get("last_updated"),
+            "reloaded_at": utc_now_iso(),
+            "reloaded_symbol": clean_symbol,
+            "live_count": len(fresh),
+            "source": "nepse_live",
+            "cooldown_seconds": self.cooldown_seconds,
+            "cooldown_remaining_seconds": self.cooldown_seconds,
+            "total_companies": saved.get("total_companies", 0),
+            "items": merged,
+        }
+
+    async def run_scheduled_update(self, batch_size: int = DEFAULT_BATCH_SIZE) -> dict[str, Any]:
+        """Run scheduled NEPSE batch fetch and update saved dividends.json only on success."""
+        saved = await self.store.load()
+        existing_items = saved.get("items", [])
+        cursor = int(saved.get("batch_cursor", 0))
+
+        batch_result = await self.fetcher.fetch_batch(cursor=cursor, batch_size=batch_size)
+        fresh_items = batch_result.get("items", [])
+        ltp_map = batch_result.get("ltp_map")
+        total_companies = int(batch_result.get("total_companies", 0))
+
+        if not fresh_items and batch_result.get("errors", 0) > 0:
+            raise RuntimeError("NEPSE update returned no valid records; kept existing saved list.")
+
+        merged = merge_announcements(
+            existing_items, fresh_items, mark_live=False, ltp_map=ltp_map
+        )
+        raw_disclosures = batch_result.get("raw_disclosures") or []
+        if raw_disclosures:
+            resolve_book_close_from_news(merged, raw_disclosures)
+        updated = await self.store.save(
+            {
+                "last_updated": utc_now_iso(),
+                "batch_cursor": batch_result.get("next_cursor", 0),
+                "total_companies": total_companies,
+                "items": merged,
+            }
+        )
+        return {
+            "status": "updated",
+            "last_updated": updated["last_updated"],
+            "fetched_records": len(fresh_items),
+            "total_items": len(merged),
+            "next_cursor": updated["batch_cursor"],
+            "total_companies": total_companies,
+            "errors": batch_result.get("errors", 0),
+            "source": updated["source"],
+        }
