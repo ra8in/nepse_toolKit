@@ -1159,6 +1159,7 @@
     const sourceLabels = {
       vercel_blob: "Vercel Blob",
       local_cache: "Local Cache",
+      temp_cache: "Temp Cache",
       nepse_saved: "NEPSE Synced",
       nepse_live: "Live Check",
     };
@@ -1723,9 +1724,19 @@
       state.dividends.page = 1;
       renderDividendsList();
       if (data.saved) {
-        noticeBanner.textContent = symbol
-          ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found) and saved.`
-          : `Live NEPSE check complete (${data.live_count || 0} recent disclosure(s) merged and saved).`;
+        if (data.save_error) {
+          noticeBanner.textContent = symbol
+            ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found). Temporary save only (Blob error: ${data.save_error}).`
+            : `Live NEPSE check complete (${data.live_count || 0} recent disclosure(s) merged). Temporary save only (Blob error: ${data.save_error}).`;
+        } else if (data.temporary) {
+          noticeBanner.textContent = symbol
+            ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found). Saved temporarily (connect Vercel Blob for permanent storage).`
+            : `Live NEPSE check complete (${data.live_count || 0} recent disclosure(s) merged). Saved temporarily (connect Vercel Blob for permanent storage).`;
+        } else {
+          noticeBanner.textContent = symbol
+            ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found) and saved.`
+            : `Live NEPSE check complete (${data.live_count || 0} recent disclosure(s) merged and saved).`;
+        }
       } else {
         noticeBanner.textContent = symbol
           ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found). Saved list unchanged.`

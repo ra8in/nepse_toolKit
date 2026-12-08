@@ -19,10 +19,15 @@ NPT_OFFSET = timezone(timedelta(hours=5, minutes=45))
 BLOB_PATHNAME = "dividends.json"
 RELOAD_COOLDOWN_SECONDS = 180  # 3 minutes cooldown between live NEPSE reloads
 DEFAULT_BATCH_SIZE = 25
-MAX_STORED_ITEMS = 250
+MAX_STORED_ITEMS = 600
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-LOCAL_CACHE_PATH = ROOT_DIR / ".cache" / "dividends.json"
+TEMP_CACHE_PATH = Path("/tmp/nepse_toolkit_dividends.json")
+LOCAL_CACHE_PATH = (
+    TEMP_CACHE_PATH
+    if os.environ.get("VERCEL")
+    else ROOT_DIR / ".cache" / "dividends.json"
+)
 BUNDLED_DATA_PATH = Path(__file__).resolve().parent / "data" / "dividends.json"
 
 _SYMBOL_IN_HEADLINE_RE = re.compile(r"\[([A-Za-z]+)\]\s*$")
@@ -762,11 +767,11 @@ def merge_announcements(
 
 
 def _blob_configured() -> bool:
-    """Return True when Vercel Blob credentials are present in the environment."""
+    """Return True when Vercel Blob token or OIDC store ID is configured."""
     return bool(
         os.environ.get("BLOB_READ_WRITE_TOKEN")
         or os.environ.get("VERCEL_BLOB_READ_WRITE_TOKEN")
-        or (os.environ.get("BLOB_STORE_ID") and os.environ.get("VERCEL_OIDC_TOKEN"))
+        or os.environ.get("BLOB_STORE_ID")
     )
 
 
@@ -812,14 +817,18 @@ class DividendStore:
         if _blob_configured():
             data = await self._load_from_blob()
 
-        if data is None and LOCAL_CACHE_PATH.exists():
-            try:
-                parsed = json.loads(LOCAL_CACHE_PATH.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-                    parsed["source"] = "local_cache"
-                    data = parsed
-            except Exception:
-                data = None
+        for cache_path, cache_source in (
+            (LOCAL_CACHE_PATH, "temp_cache" if os.environ.get("VERCEL") and LOCAL_CACHE_PATH == TEMP_CACHE_PATH else "local_cache"),
+            (TEMP_CACHE_PATH, "temp_cache"),
+        ):
+            if data is None and cache_path.exists():
+                try:
+                    parsed = json.loads(cache_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+                        parsed["source"] = cache_source
+                        data = parsed
+                except Exception:
+                    data = None
 
         if data is None:
             data = _load_bundled_snapshot()
@@ -828,31 +837,51 @@ class DividendStore:
         self._memory_expires_at = now + self.cache_ttl_seconds
         return data
 
-    async def save(self, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """Persist updated dividends.json to Vercel Blob (or local cache in dev)."""
+    def _build_storage_payload(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         clean_items = [
             {k: v for k, v in item.items() if k != "is_live"}
             for item in snapshot.get("items", [])
         ]
-        payload = {
+        return {
             "last_updated": snapshot.get("last_updated") or utc_now_iso(),
             "batch_cursor": int(snapshot.get("batch_cursor", 0)),
             "total_companies": int(snapshot.get("total_companies", 0)),
             "items": clean_items,
         }
+
+    def save_local_cache(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Write clean snapshot to local cache, falling back to /tmp if filesystem is read-only."""
+        payload = self._build_storage_payload(snapshot)
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+        try:
+            LOCAL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            LOCAL_CACHE_PATH.write_text(serialized, encoding="utf-8")
+            payload["source"] = (
+                "temp_cache"
+                if os.environ.get("VERCEL") and LOCAL_CACHE_PATH == TEMP_CACHE_PATH
+                else "local_cache"
+            )
+        except OSError:
+            TEMP_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            TEMP_CACHE_PATH.write_text(serialized, encoding="utf-8")
+            payload["source"] = "temp_cache"
+        self._memory_snapshot = payload
+        self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
+        return payload
+
+    async def save(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Persist updated dividends.json to Vercel Blob (or writable local cache in dev)."""
+        payload = self._build_storage_payload(snapshot)
         raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         if _blob_configured():
             await self._save_to_blob(raw_bytes)
             payload["source"] = "vercel_blob"
-        else:
-            LOCAL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            LOCAL_CACHE_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            payload["source"] = "local_cache"
+            self._memory_snapshot = payload
+            self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
+            return payload
 
-        self._memory_snapshot = payload
-        self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
-        return payload
+        return self.save_local_cache(payload)
 
     async def _load_from_blob(self) -> dict[str, Any] | None:
         from vercel import blob
@@ -964,16 +993,19 @@ class NepseDividendFetcher:
         return headers, company_map, sec_id_map, active_eq, ltp_map
 
     async def _get_json(self, session: aiohttp.ClientSession, url: str) -> Any:
-        for attempt in range(2):
+        for attempt in range(3):
             try:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=12)) as resp:
                     if resp.status == 200:
                         return await resp.json()
+                    if resp.status in (429, 502, 503, 504) and attempt < 2:
+                        await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
                     return []
             except Exception:
-                if attempt == 1:
+                if attempt == 2:
                     raise
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.4 * (attempt + 1))
         return []
 
     async def _fetch_company_records(
@@ -1209,21 +1241,31 @@ class DividendService:
         last_updated = saved.get("last_updated")
         source = saved.get("source", "nepse_saved")
         was_saved = False
+        is_temporary = False
+        save_error: str | None = None
         if fresh:
+            snapshot_payload = {
+                "last_updated": utc_now_iso(),
+                "batch_cursor": saved.get("batch_cursor", 0),
+                "total_companies": saved.get("total_companies", 0),
+                "items": merged,
+            }
             try:
-                updated = await self.store.save(
-                    {
-                        "last_updated": utc_now_iso(),
-                        "batch_cursor": saved.get("batch_cursor", 0),
-                        "total_companies": saved.get("total_companies", 0),
-                        "items": merged,
-                    }
-                )
+                updated = await self.store.save(snapshot_payload)
                 last_updated = updated["last_updated"]
                 source = updated["source"]
                 was_saved = True
-            except Exception:
-                was_saved = False
+                is_temporary = source == "temp_cache"
+            except Exception as exc:
+                save_error = f"{type(exc).__name__}: {exc}"
+                try:
+                    updated = self.store.save_local_cache(snapshot_payload)
+                    last_updated = updated["last_updated"]
+                    source = updated["source"]
+                    was_saved = True
+                    is_temporary = source == "temp_cache"
+                except Exception:
+                    was_saved = False
 
         return {
             "last_updated": last_updated,
@@ -1231,6 +1273,8 @@ class DividendService:
             "reloaded_symbol": clean_symbol,
             "live_count": len(fresh),
             "saved": was_saved,
+            "temporary": is_temporary,
+            "save_error": save_error,
             "source": source,
             "cooldown_seconds": self.cooldown_seconds,
             "cooldown_remaining_seconds": self.cooldown_seconds,

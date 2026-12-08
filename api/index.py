@@ -153,20 +153,21 @@ def post_averaging(payload: AveragingRequest) -> AveragingResponse:
 
 
 @app.get("/api/dividends")
-async def get_saved_dividends() -> dict[str, Any]:
+async def get_saved_dividends() -> JSONResponse:
     """Return latest saved dividends from Blob/cache without calling NEPSE."""
-    return await dividend_service.get_saved_dividends()
+    data = await dividend_service.get_saved_dividends()
+    return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/dividends/reload")
 async def post_reload_dividends(
     payload: ReloadDividendsRequest | None = None,
 ) -> JSONResponse:
-    """Reload live NEPSE announcements (or one symbol) with cooldown without saving."""
+    """Reload live NEPSE announcements (or one symbol) with cooldown and save merged results."""
     symbol = payload.symbol if payload else None
     try:
         data = await dividend_service.reload_live(symbol=symbol)
-        return JSONResponse(status_code=200, content=data)
+        return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
     except ReloadCooldownError as exc:
         return JSONResponse(
             status_code=429,

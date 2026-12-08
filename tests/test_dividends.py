@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
@@ -406,6 +407,7 @@ def isolated_dividend_service(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setattr("api.dividends.LOCAL_CACHE_PATH", cache_file)
+    monkeypatch.setattr("api.dividends.TEMP_CACHE_PATH", tmp_path / "tmp_dividends.json")
     monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
     monkeypatch.delenv("VERCEL_BLOB_READ_WRITE_TOKEN", raising=False)
     monkeypatch.delenv("BLOB_STORE_ID", raising=False)
@@ -585,4 +587,27 @@ async def test_vercel_blob_store_reads_writes_with_private_fallback(monkeypatch)
     loaded = await store.load()
     assert loaded["source"] == "vercel_blob"
     assert loaded["items"][0]["symbol"] == "GVL"
+
+
+def test_blob_oidc_detection_and_readonly_fallback(tmp_path, monkeypatch):
+    from api.dividends import _blob_configured
+
+    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
+    monkeypatch.delenv("VERCEL_BLOB_READ_WRITE_TOKEN", raising=False)
+    monkeypatch.delenv("BLOB_STORE_ID", raising=False)
+    assert _blob_configured() is False
+
+    # OIDC mode (BLOB_STORE_ID without BLOB_READ_WRITE_TOKEN) must be recognized
+    monkeypatch.setenv("BLOB_STORE_ID", "store_oidc_123")
+    assert _blob_configured() is True
+    monkeypatch.delenv("BLOB_STORE_ID", raising=False)
+
+    # Read-only LOCAL_CACHE_PATH falls back cleanly to writable TEMP_CACHE_PATH
+    temp_file = tmp_path / "fallback_dividends.json"
+    monkeypatch.setattr("api.dividends.TEMP_CACHE_PATH", temp_file)
+    monkeypatch.setattr("api.dividends.LOCAL_CACHE_PATH", Path("/proc/readonly/dividends.json"))
+    store = DividendStore(cache_ttl_seconds=0)
+    saved = store.save_local_cache({"last_updated": "2026-12-08T12:00:00+00:00", "items": [{"symbol": "KBL"}]})
+    assert saved["source"] == "temp_cache"
+    assert json.loads(temp_file.read_text(encoding="utf-8"))["items"][0]["symbol"] == "KBL"
 
