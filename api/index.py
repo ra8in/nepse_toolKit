@@ -224,7 +224,10 @@ INDEX_HTML = PUBLIC_DIR / "index.html"
 def serve_frontend_page(request: Request) -> Response:
     """Serve frontend HTML for clean /path routes (keeping /api/* strictly for backend API)."""
     if INDEX_HTML.exists():
-        return FileResponse(INDEX_HTML)
+        return FileResponse(
+            INDEX_HTML,
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
     query = f"&{request.url.query}" if request.url.query else ""
     return RedirectResponse(url=f"/?p={request.url.path}{query}", status_code=307)
 

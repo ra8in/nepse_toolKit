@@ -602,6 +602,12 @@ def test_blob_oidc_detection_and_readonly_fallback(tmp_path, monkeypatch):
     assert _blob_configured() is True
     monkeypatch.delenv("BLOB_STORE_ID", raising=False)
 
+    # Custom-prefixed Vercel Blob token (*_READ_WRITE_TOKEN) must be auto-detected
+    monkeypatch.setenv("NEPSE_READ_WRITE_TOKEN", "vercel_blob_rw_custom_secret")
+    assert _blob_configured() is True
+    monkeypatch.delenv("NEPSE_READ_WRITE_TOKEN", raising=False)
+    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
+
     # Read-only LOCAL_CACHE_PATH falls back cleanly to writable TEMP_CACHE_PATH
     temp_file = tmp_path / "fallback_dividends.json"
     monkeypatch.setattr("api.dividends.TEMP_CACHE_PATH", temp_file)

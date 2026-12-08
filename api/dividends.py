@@ -769,12 +769,18 @@ def merge_announcements(
 
 
 def _blob_configured() -> bool:
-    """Return True when Vercel Blob token or OIDC store ID is configured."""
-    return bool(
+    """Return True when Vercel Blob token (default or custom prefix) or OIDC store ID exists."""
+    if (
         os.environ.get("BLOB_READ_WRITE_TOKEN")
         or os.environ.get("VERCEL_BLOB_READ_WRITE_TOKEN")
         or os.environ.get("BLOB_STORE_ID")
-    )
+    ):
+        return True
+    for key, val in os.environ.items():
+        if key.endswith("_READ_WRITE_TOKEN") and val.strip().startswith("vercel_blob_rw_"):
+            os.environ["BLOB_READ_WRITE_TOKEN"] = val.strip()
+            return True
+    return False
 
 
 def _load_bundled_snapshot() -> dict[str, Any]:
