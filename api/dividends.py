@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -17,6 +18,7 @@ from nepse_data_api import Nepse
 
 NPT_OFFSET = timezone(timedelta(hours=5, minutes=45))
 BLOB_PATHNAME = "dividends.json"
+logger = logging.getLogger("nepse.dividends")
 RELOAD_COOLDOWN_SECONDS = 180  # 3 minutes cooldown between live NEPSE reloads
 DEFAULT_BATCH_SIZE = 25
 MAX_STORED_ITEMS = 600
@@ -1241,8 +1243,6 @@ class DividendService:
         last_updated = saved.get("last_updated")
         source = saved.get("source", "nepse_saved")
         was_saved = False
-        is_temporary = False
-        save_error: str | None = None
         if fresh:
             snapshot_payload = {
                 "last_updated": utc_now_iso(),
@@ -1255,16 +1255,28 @@ class DividendService:
                 last_updated = updated["last_updated"]
                 source = updated["source"]
                 was_saved = True
-                is_temporary = source == "temp_cache"
+                if source == "temp_cache":
+                    logger.warning(
+                        "Saved %s live reload to temporary /tmp cache; connect Vercel Blob for persistent storage.",
+                        clean_symbol or "disclosures",
+                    )
             except Exception as exc:
-                save_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "Vercel Blob save failed during live reload (%s): %s. Falling back to temporary cache.",
+                    clean_symbol or "disclosures",
+                    exc,
+                )
                 try:
                     updated = self.store.save_local_cache(snapshot_payload)
                     last_updated = updated["last_updated"]
                     source = updated["source"]
                     was_saved = True
-                    is_temporary = source == "temp_cache"
-                except Exception:
+                except Exception as cache_exc:
+                    logger.error(
+                        "Failed to save live reload fallback cache (%s): %s",
+                        clean_symbol or "disclosures",
+                        cache_exc,
+                    )
                     was_saved = False
 
         return {
@@ -1273,8 +1285,6 @@ class DividendService:
             "reloaded_symbol": clean_symbol,
             "live_count": len(fresh),
             "saved": was_saved,
-            "temporary": is_temporary,
-            "save_error": save_error,
             "source": source,
             "cooldown_seconds": self.cooldown_seconds,
             "cooldown_remaining_seconds": self.cooldown_seconds,
