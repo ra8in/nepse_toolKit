@@ -32,10 +32,9 @@ def test_health_and_rates_endpoints():
 def test_frontend_served_locally():
     res = client.get("/")
     assert res.status_code == 200
-    assert "Buy / Sell" in res.text
-    assert "Price Adjustment" in res.text
-    assert "Dividend" in res.text
-    assert "Share Averaging" in res.text
+    assert "text/html" in res.headers["content-type"]
+    assert "NEPSE Toolkit" in res.text
+    assert '<div id="root"></div>' in res.text
 
 
 def test_buy_mode_calculation():

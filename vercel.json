@@ -1,7 +1,7 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "cd frontend && npm ci",
-  "buildCommand": "cd frontend && npm run build",
+  "framework": null,
+  "buildCommand": "cd frontend && npm ci && npm run build",
   "outputDirectory": "frontend/dist",
   "headers": [
     {
@@ -33,6 +33,7 @@
     }
   ],
   "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/home", "destination": "/index.html" },
     { "source": "/announcements", "destination": "/index.html" },
     { "source": "/dividends", "destination": "/index.html" },
