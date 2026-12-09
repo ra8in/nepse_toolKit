@@ -154,7 +154,7 @@ def post_averaging(payload: AveragingRequest) -> AveragingResponse:
 
 @app.get("/api/dividends")
 async def get_saved_dividends() -> JSONResponse:
-    """Return latest saved dividends from Blob/cache without calling NEPSE."""
+    """Return latest saved dividends from Neon or configured fallback storage."""
     data = await dividend_service.get_saved_dividends()
     return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
 

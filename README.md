@@ -26,7 +26,7 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
 - `POST /api/adjustment` - Bonus or Right price adjustment calculation.
 - `POST /api/dividend` - Dividend tax and unit calculation.
 - `POST /api/averaging` - Multi-lot WACC calculation.
-- `GET /api/dividends` - Returns saved NEPSE announcements from Vercel Blob (or bundled/local storage).
+- `GET /api/dividends` - Returns saved NEPSE announcements from Neon when `DATABASE_URL` is set, otherwise the existing Blob/bundled/local storage.
 - `POST /api/dividends/reload` - Cooldown-protected live NEPSE fetch (`{"symbol": "..."}` optional).
 - `GET|POST /api/dividends/cron` - Scheduled full/batch NEPSE sync protected by `Authorization: Bearer <CRON_SECRET>`.
 
@@ -34,9 +34,23 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
 
 ## Production Configuration (Vercel)
 
-1. Connect a **Vercel Blob** store (`BLOB_READ_WRITE_TOKEN`) for persistent `dividends.json` storage.
-2. Set `CRON_SECRET` (a random string of 16+ characters) in Vercel Environment Variables to authorize `/api/dividends/cron`.
-3. `vercel.json` configures twice-daily Vercel Schedules (`15 4 * * *` and `15 12 * * *` UTC) targeting `POST /api/dividends/cron`.
+1. Create a **Neon** PostgreSQL project—either via **Vercel Marketplace** (Dashboard → Project → **Storage** / **Integrations** → **Neon Postgres**, or `vercel install neon`), or directly in the [Neon Console](https://console.neon.tech). Keep its region close to the Vercel Function region; if Vercel uses `iad1`, pick `aws-us-east-1`.
+2. Install the updated backend requirements into `.venv` and apply the schema + import `api/data/dividends.json` once from a local checkout using the **direct** (unpooled) connection URL:
+
+   ```bash
+   uv pip install --python .venv/bin/python -r requirements.txt
+   read -rsp 'Paste Neon direct connection URL: ' DATABASE_URL
+   printf '\n'
+   export DATABASE_URL
+   .venv/bin/python -m api.db migrate --seed
+   unset DATABASE_URL
+   ```
+
+3. If you added Neon manually instead of via Vercel Marketplace, copy the **pooled** connection string from Neon’s **Connect** dialog (its hostname contains `-pooler`), add it as `DATABASE_URL` in Vercel **Project Settings → Environment Variables** for **Production**, and redeploy so new functions pick it up. (Vercel Marketplace Neon injects `DATABASE_URL` and `DATABASE_URL_UNPOOLED` automatically; if you pull them locally with `vercel env pull .env.local`, `python -m api.db migrate --seed` automatically prefers `DATABASE_URL_UNPOOLED`.)
+4. Set `CRON_SECRET` in Vercel Environment Variables to authorize `/api/dividends/cron`.
+5. `vercel.json` configures twice-daily Vercel Schedules (`15 4 * * *` and `15 12 * * *` UTC) targeting `POST /api/dividends/cron`.
+
+Keep both connection URLs out of git and chat. When `DATABASE_URL` is configured, the API reads and writes announcements in Neon; without it, the existing Blob/bundled/local storage remains active.
 
 ## Local Development & Tests
 
@@ -59,7 +73,7 @@ Run the API and frontend in separate terminals:
 npm --prefix frontend run dev
 ```
 
-Open the Vite URL printed in the frontend terminal. Its `/api/*` requests are proxied to FastAPI on port `8000`. Company profiles currently use the saved announcement feed; full profile, director, and financial-report data depends on the planned companies API and database phase.
+Open the Vite URL printed in the frontend terminal. Its `/api/*` requests are proxied to FastAPI on port `8000`. The database schema includes company profile, director, and financial-report tables; their data sync and profile API are still future work.
 
 Run tests with:
 

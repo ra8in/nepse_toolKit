@@ -15,6 +15,13 @@ from typing import Any
 import aiohttp
 from nepalify import bs_to_ad
 from nepse_data_api import Nepse
+from api.db import (
+    database_configured,
+    get_reload_cooldown_remaining,
+    load_dividend_snapshot,
+    reserve_reload_slot,
+    save_dividend_snapshot,
+)
 
 NPT_OFFSET = timezone(timedelta(hours=5, minutes=45))
 BLOB_PATHNAME = "dividends.json"
@@ -803,7 +810,7 @@ def _load_bundled_snapshot() -> dict[str, Any]:
 
 
 class DividendStore:
-    """Read/write dividends.json using Vercel Blob in prod or local JSON cache in dev."""
+    """Persist announcements in Neon when configured, with legacy storage as fallback."""
 
     def __init__(self, cache_ttl_seconds: int = 60) -> None:
         self.cache_ttl_seconds = cache_ttl_seconds
@@ -822,7 +829,16 @@ class DividendStore:
             return self._memory_snapshot
 
         data: dict[str, Any] | None = None
-        if _blob_configured():
+        if database_configured():
+            try:
+                data = await asyncio.to_thread(load_dividend_snapshot)
+                if data is not None:
+                    data["source"] = "neon"
+            except Exception as exc:
+                logger.warning("Failed to load dividends from Neon; falling back to local snapshot: %s", exc)
+                data = None
+
+        if data is None and _blob_configured() and not database_configured():
             data = await self._load_from_blob()
 
         for cache_path, cache_source in (
@@ -878,8 +894,23 @@ class DividendStore:
         return payload
 
     async def save(self, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """Persist updated dividends.json to Vercel Blob (or writable local cache in dev)."""
+        """Persist an updated snapshot to Neon or the existing Blob/local store."""
         payload = self._build_storage_payload(snapshot)
+
+        if database_configured():
+            saved = await asyncio.to_thread(save_dividend_snapshot, payload)
+            payload.update(
+                {
+                    "last_updated": saved["last_updated"],
+                    "batch_cursor": saved["batch_cursor"],
+                    "total_companies": saved["total_companies"],
+                    "source": "neon",
+                }
+            )
+            self._memory_snapshot = payload
+            self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
+            return payload
+
         raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         if _blob_configured():
@@ -1199,15 +1230,25 @@ class DividendService:
         remaining = int(self.cooldown_seconds - elapsed)
         return max(0, remaining)
 
+    async def _get_cooldown_remaining(self) -> int:
+        if database_configured():
+            try:
+                return await asyncio.to_thread(
+                    get_reload_cooldown_remaining, self.cooldown_seconds
+                )
+            except Exception as exc:
+                logger.warning("Failed to check reload cooldown in Neon; falling back to process state: %s", exc)
+        return self.cooldown_remaining()
+
     async def get_saved_dividends(self) -> dict[str, Any]:
-        """Return saved dividends without touching NEPSE."""
+        """Return saved dividend data without touching NEPSE."""
         data = await self.store.load()
         return {
             "last_updated": data.get("last_updated"),
             "reloaded_at": None,
             "source": data.get("source", "nepse_saved"),
             "cooldown_seconds": self.cooldown_seconds,
-            "cooldown_remaining_seconds": self.cooldown_remaining(),
+            "cooldown_remaining_seconds": await self._get_cooldown_remaining(),
             "total_companies": data.get("total_companies", 0),
             "items": data.get("items", []),
         }
@@ -1218,9 +1259,16 @@ class DividendService:
         if clean_symbol and not _ALPHA_SYMBOL_RE.match(clean_symbol):
             raise ValueError("Stock symbol must contain letters only (e.g. NABIL, UNL, NICA).")
 
-        remaining = self.cooldown_remaining()
+        remaining = await self._get_cooldown_remaining()
         if remaining > 0:
             raise ReloadCooldownError(remaining)
+
+        if database_configured():
+            remaining = await asyncio.to_thread(
+                reserve_reload_slot, self.cooldown_seconds
+            )
+            if remaining > 0:
+                raise ReloadCooldownError(remaining)
 
         saved = await self.store.load()
         existing_items = saved.get("items", [])
@@ -1268,21 +1316,24 @@ class DividendService:
                     )
             except Exception as exc:
                 logger.warning(
-                    "Vercel Blob save failed during live reload (%s): %s. Falling back to temporary cache.",
+                    "Persistent save failed during live reload (%s): %s.",
                     clean_symbol or "disclosures",
                     exc,
                 )
-                try:
-                    updated = self.store.save_local_cache(snapshot_payload)
-                    last_updated = updated["last_updated"]
-                    source = updated["source"]
-                    was_saved = True
-                except Exception as cache_exc:
-                    logger.error(
-                        "Failed to save live reload fallback cache (%s): %s",
-                        clean_symbol or "disclosures",
-                        cache_exc,
-                    )
+                if not database_configured():
+                    try:
+                        updated = self.store.save_local_cache(snapshot_payload)
+                        last_updated = updated["last_updated"]
+                        source = updated["source"]
+                        was_saved = True
+                    except Exception as cache_exc:
+                        logger.error(
+                            "Failed to save live reload fallback cache (%s): %s",
+                            clean_symbol or "disclosures",
+                            cache_exc,
+                        )
+                        was_saved = False
+                else:
                     was_saved = False
 
         return {
@@ -1299,7 +1350,7 @@ class DividendService:
         }
 
     async def run_scheduled_update(self, batch_size: int = DEFAULT_BATCH_SIZE) -> dict[str, Any]:
-        """Run scheduled NEPSE batch fetch and update saved dividends.json only on success."""
+        """Run a scheduled NEPSE batch and persist it only after a successful fetch."""
         saved = await self.store.load()
         existing_items = saved.get("items", [])
         cursor = int(saved.get("batch_cursor", 0))

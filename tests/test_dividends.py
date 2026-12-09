@@ -411,6 +411,8 @@ def isolated_dividend_service(tmp_path, monkeypatch):
     monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
     monkeypatch.delenv("VERCEL_BLOB_READ_WRITE_TOKEN", raising=False)
     monkeypatch.delenv("BLOB_STORE_ID", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
 
     fake_fetcher = FakeFetcher()
     service = DividendService(
@@ -573,6 +575,8 @@ async def test_vercel_blob_store_reads_writes_with_private_fallback(monkeypatch)
             raise BlobAccessError("Store is private")
         return type("GetRes", (), {"body": stored["body"]})()
 
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
     monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "vercel_blob_rw_test_123")
     monkeypatch.setattr(vercel_blob, "put_blob", fake_put)
     monkeypatch.setattr(vercel_blob, "get_blob", fake_get)
@@ -595,6 +599,8 @@ def test_blob_oidc_detection_and_readonly_fallback(tmp_path, monkeypatch):
     monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
     monkeypatch.delenv("VERCEL_BLOB_READ_WRITE_TOKEN", raising=False)
     monkeypatch.delenv("BLOB_STORE_ID", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
     assert _blob_configured() is False
 
     # OIDC mode (BLOB_STORE_ID without BLOB_READ_WRITE_TOKEN) must be recognized
