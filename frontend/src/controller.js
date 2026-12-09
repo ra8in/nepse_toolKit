@@ -25,6 +25,7 @@ export function createToolkitController({ navigate }) {
       loadError: false,
       filterType: "dividends",
       bookCloseSort: "none", // 'none' | 'soon' | 'open'
+      announcedFilter: "none", // 'none' | 'today' | 'week'
       search: "",
       page: 1,
       cooldownUntilMs: 0,
@@ -1066,6 +1067,18 @@ export function createToolkitController({ navigate }) {
     return `${map.year}-${map.month}-${map.day}`;
   }
 
+  function getNepalWeekRangeYmd() {
+    const today = new Date(`${getNepalTodayYmd()}T00:00:00Z`);
+    const start = new Date(today);
+    start.setUTCDate(start.getUTCDate() - start.getUTCDay());
+    const end = new Date(start);
+    end.setUTCDate(end.getUTCDate() + 6);
+    return {
+      start: start.toISOString().slice(0, 10),
+      end: end.toISOString().slice(0, 10),
+    };
+  }
+
   function daysUntilYmd(ymd) {
     if (!ymd) return null;
     const today = getNepalTodayYmd();
@@ -1159,12 +1172,18 @@ export function createToolkitController({ navigate }) {
   function getFilteredDividends() {
     const q = state.dividends.search.trim().toUpperCase();
     const f = state.dividends.filterType;
+    const announcedFilter = state.dividends.announcedFilter;
+    const today = announcedFilter === "today" ? getNepalTodayYmd() : null;
+    const week = announcedFilter === "week" ? getNepalWeekRangeYmd() : null;
     const list = state.dividends.items.filter((item) => {
       if (f === "right") {
         if (!(Number(item.right_percent) > 0)) return false;
       } else if (!(Number(item.bonus_percent) > 0) && !(Number(item.cash_percent) > 0)) {
         return false;
       }
+      const announcementDate = item.announcement_date || "";
+      if (today && announcementDate !== today) return false;
+      if (week && (announcementDate < week.start || announcementDate > week.end)) return false;
       if (q) {
         const sym = String(item.symbol || "").toUpperCase();
         const name = String(item.company_name || "").toUpperCase();
@@ -1228,6 +1247,14 @@ export function createToolkitController({ navigate }) {
     renderDividendsList();
   }
 
+  function cycleAnnouncedFilter() {
+    const order = ["none", "today", "week"];
+    const nextIdx = (order.indexOf(state.dividends.announcedFilter) + 1) % order.length;
+    state.dividends.announcedFilter = order[nextIdx];
+    state.dividends.page = 1;
+    renderDividendsList();
+  }
+
   function getBookCloseSortUi() {
     const mode = state.dividends.bookCloseSort;
     if (mode === "soon") {
@@ -1254,6 +1281,32 @@ export function createToolkitController({ navigate }) {
       ariaSort: "none",
       active: false,
       title: "Filter Book Close (Soon / All Open)",
+    };
+  }
+
+  function getAnnouncedFilterUi() {
+    const mode = state.dividends.announcedFilter;
+    if (mode === "today") {
+      return {
+        label: '<span>Announced</span><span class="sort-pill">Today</span>',
+        mobileLabel: "Announced: Today",
+        active: true,
+        title: "Show announcements from today (Nepal time); click for This Week",
+      };
+    }
+    if (mode === "week") {
+      return {
+        label: '<span>Announced</span><span class="sort-pill">This Week</span>',
+        mobileLabel: "Announced: This Week",
+        active: true,
+        title: "Show announcements from this week (Sunday to Saturday); click to show all",
+      };
+    }
+    return {
+      label: '<span>Announced</span><span class="sort-pill">Default</span>',
+      mobileLabel: "Announced: Default",
+      active: false,
+      title: "Filter announcements by date (Today / This Week)",
     };
   }
 
@@ -1458,6 +1511,7 @@ export function createToolkitController({ navigate }) {
     renderDividendsMeta();
 
     const sortUi = getBookCloseSortUi();
+    const announcedUi = getAnnouncedFilterUi();
     const isRightTab = state.dividends.filterType === "right";
     const mobileSortBtn = document.querySelector(".mobile-sort-btn[data-sort-bookclose]");
     if (mobileSortBtn) {
@@ -1465,6 +1519,13 @@ export function createToolkitController({ navigate }) {
       mobileSortBtn.classList.toggle("active", sortUi.active);
       mobileSortBtn.title = sortUi.title;
       mobileSortBtn.hidden = false;
+    }
+    const mobileAnnouncedBtn = document.querySelector(".mobile-sort-btn[data-sort-announced]");
+    if (mobileAnnouncedBtn) {
+      mobileAnnouncedBtn.innerHTML = announcedUi.mobileLabel;
+      mobileAnnouncedBtn.classList.toggle("active", announcedUi.active);
+      mobileAnnouncedBtn.title = announcedUi.title;
+      mobileAnnouncedBtn.hidden = false;
     }
 
     const rows = getFilteredDividends();
@@ -1596,7 +1657,9 @@ export function createToolkitController({ navigate }) {
               <th class="num bc-col" aria-sort="${sortUi.ariaSort}">
                 <button type="button" class="th-sort-btn${sortUi.active ? " active" : ""}" data-sort-bookclose title="${escapeHtml(sortUi.title)}">${sortUi.label}</button>
               </th>
-              <th class="num ann-col">Announced</th>
+              <th class="num ann-col">
+                <button type="button" class="th-sort-btn${announcedUi.active ? " active" : ""}" data-sort-announced title="${escapeHtml(announcedUi.title)}">${announcedUi.label}</button>
+              </th>
               <th class="act-col"></th>
             </tr>
           </thead>
@@ -1609,6 +1672,9 @@ export function createToolkitController({ navigate }) {
 
     container.querySelectorAll("[data-sort-bookclose]").forEach((btn) => {
       btn.addEventListener("click", cycleBookCloseSort);
+    });
+    container.querySelectorAll("[data-sort-announced]").forEach((btn) => {
+      btn.addEventListener("click", cycleAnnouncedFilter);
     });
 
     container.querySelectorAll("[data-div-page]").forEach((btn) => {
@@ -2038,6 +2104,7 @@ export function createToolkitController({ navigate }) {
   });
 
   document.querySelector(".mobile-sort-btn[data-sort-bookclose]")?.addEventListener("click", cycleBookCloseSort);
+  document.querySelector(".mobile-sort-btn[data-sort-announced]")?.addEventListener("click", cycleAnnouncedFilter);
 
   document.addEventListener("click", (e) => {
     const menu = document.getElementById("row-action-menu");
