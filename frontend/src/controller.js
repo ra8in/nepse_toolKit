@@ -1303,8 +1303,8 @@ export function createToolkitController({ navigate }) {
       };
     }
     return {
-      label: '<span>Announced</span><span class="sort-pill">Default</span>',
-      mobileLabel: "Announced: Default",
+      label: '<span>Announced</span><span class="sort-pill">Sort &#8597;</span>',
+      mobileLabel: "Announced: Sort &#8597;",
       active: false,
       title: "Filter announcements by date (Today / This Week)",
     };
