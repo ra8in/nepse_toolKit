@@ -1734,18 +1734,10 @@ export function createToolkitController({ navigate }) {
 
       state.dividends.page = 1;
       renderDividendsList();
-      if (data.saved) {
-        noticeBanner.textContent = symbol
-          ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found) and saved.`
-          : `Live NEPSE check complete (${data.live_count || 0} recent disclosure(s) merged and saved).`;
-      } else {
-        noticeBanner.textContent = symbol
-          ? `Live NEPSE check complete for ${symbol} (${data.live_count || 0} record(s) found). Saved list unchanged.`
-          : `Live NEPSE check complete (no new disclosures found). Saved list unchanged.`;
-      }
+      noticeBanner.textContent = "Update check complete.";
       noticeBanner.hidden = false;
     } catch {
-      errBanner.textContent = "Could not reach NEPSE right now. Showing last saved list.";
+      errBanner.textContent = "Could not check for updates right now. Please try again.";
       errBanner.hidden = false;
     } finally {
       state.dividends.loading = false;
