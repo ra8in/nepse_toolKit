@@ -10,7 +10,7 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
   - Sort and filter **Book Close** dates (`Sort`, `Soon` upcoming soonest-first, `All Open` not yet closed).
   - Paginated (50 entries per page) with FY badges, status tags (`Proposed`, `AGM Notice`, `Approved`), and live LTP display.
   - Per-row three-dot action menu (`⋮`) to pre-fill **Calculate Dividend**, **Adjust Bonus Price**, or **Adjust Right Price**.
-  - Cooldown-protected **Reload** (`180s` cooldown, full feed or single symbol lookup) that merges and saves live NEPSE records into storage.
+  - Cooldown-protected **Check Updates** (`180s` cooldown, recent announcements or single symbol lookup) that merges and saves live NEPSE records into storage.
 - **Company profile (`/company/:symbol`)** - Current saved LTP, corporate-action history with announcement date/time and book-close details, and a `⋮` menu for prefilled calculators.
 - **Calculators (`/calculator`)**:
   - **Buy / Sell (`/calculator`)** - Net payable/receivable, NEPSE tiered broker commission slabs (`0.36%` down to `0.24%`, min Rs 10), `0.015%` SEBON fee, `Rs 25` CDSC DP charge, Individual/Institutional CGT (`5%`, `3.75%`, `10%`), and exact break-even sell price.
@@ -43,7 +43,7 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
    .venv/bin/python -m api.db sync
    ```
 
-   The tables start empty in a new database. Run `python -m api.db sync` once to backfill active equities from NEPSE into Neon, or use the app's **Reload** action / scheduled cron endpoint to sync updates over time. Existing Neon records remain in the database; the bundled JSON snapshot is no longer used.
+   The tables start empty in a new database. Run `python -m api.db sync` once to backfill active equities from NEPSE into Neon, or use **Check Updates** in the app / the scheduled cron endpoint to sync updates over time. Existing Neon records remain in the database; the bundled JSON snapshot is no longer used.
 
 3. If you added Neon manually instead of via Vercel Marketplace, copy the **pooled** connection string from Neon’s **Connect** dialog (its hostname contains `-pooler`), add it as `DATABASE_URL` in Vercel **Project Settings → Environment Variables** for **Production**, and redeploy so new functions pick it up. (Vercel Marketplace Neon injects `DATABASE_URL` and `DATABASE_URL_UNPOOLED` automatically; migrations prefer `DATABASE_URL_UNPOOLED` when available.)
 4. Set `CRON_SECRET` in Vercel Environment Variables to authorize `/api/dividends/cron`.

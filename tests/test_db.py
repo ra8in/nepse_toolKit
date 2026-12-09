@@ -148,6 +148,12 @@ def test_database_url_resolution_prefers_direct_for_migrations(monkeypatch):
     assert "ep-pooler" in db._resolve_database_url(prefer_direct=False)
     assert "ep-direct" in db._resolve_database_url(prefer_direct=True)
 
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "psql 'postgresql://user:pass@ep-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require'",
+    )
+    assert db._resolve_database_url(prefer_direct=False).startswith("postgresql://user:pass@ep-pooler")
+
 
 def test_migrate_database_runs_schema_with_direct_connection(monkeypatch):
     state = _patch_fake_db(monkeypatch)

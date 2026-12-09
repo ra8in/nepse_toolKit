@@ -1094,7 +1094,7 @@ class ReloadCooldownError(Exception):
     def __init__(self, remaining_seconds: int) -> None:
         self.remaining_seconds = remaining_seconds
         super().__init__(
-            f"Please wait {remaining_seconds} seconds before reloading live NEPSE data."
+            f"Please wait {remaining_seconds} seconds before checking live NEPSE updates."
         )
 
 

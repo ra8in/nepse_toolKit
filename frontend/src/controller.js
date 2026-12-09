@@ -1097,7 +1097,7 @@ export function createToolkitController({ navigate }) {
     if (!btn) return;
     if (state.dividends.loading) {
       btn.disabled = true;
-      btn.textContent = "Reloading...";
+      btn.textContent = "Checking...";
       return;
     }
     const remaining = Math.max(
@@ -1109,7 +1109,7 @@ export function createToolkitController({ navigate }) {
       btn.textContent = `Wait ${formatSeconds(remaining)}`;
     } else {
       btn.disabled = false;
-      btn.textContent = "Reload";
+      btn.textContent = "Check Updates";
       if (state.dividends.cooldownTimer) {
         clearInterval(state.dividends.cooldownTimer);
         state.dividends.cooldownTimer = null;
@@ -1488,7 +1488,7 @@ export function createToolkitController({ navigate }) {
       : state.dividends.items.length === 0 &&
           !state.dividends.lastUpdated &&
           !state.dividends.search.trim()
-        ? "No announcements synced yet. Click Reload to fetch live NEPSE disclosures."
+        ? "No announcements synced yet. Click Check Updates to fetch recent NEPSE announcements."
         : `No matching ${isRightTab ? "right share" : "dividend"} announcements found.`;
     const colSpan = isRightTab ? 6 : 8;
 
@@ -1699,7 +1699,7 @@ export function createToolkitController({ navigate }) {
         const rem = Number(data?.cooldown_remaining_seconds || 0);
         if (rem > 0) startCooldown(rem);
         errBanner.textContent =
-          data?.message || `Please wait ${formatSeconds(rem)} before reloading again.`;
+          data?.message || `Please wait ${formatSeconds(rem)} before checking again.`;
         errBanner.hidden = false;
         return;
       }

@@ -20,11 +20,21 @@ STATUS_LABELS = {
 }
 
 
+def _clean_database_url(raw: str) -> str:
+    """Trim whitespace, accidental outer quotes, or a copied `psql ` command prefix."""
+    value = raw.strip()
+    if value.lower().startswith("psql "):
+        value = value[5:].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value
+
+
 def database_configured() -> bool:
     """Whether Neon persistence is enabled for this process."""
     return bool(
-        os.environ.get("DATABASE_URL", "").strip()
-        or os.environ.get("POSTGRES_URL", "").strip()
+        _clean_database_url(os.environ.get("DATABASE_URL", ""))
+        or _clean_database_url(os.environ.get("POSTGRES_URL", ""))
     )
 
 
@@ -36,7 +46,7 @@ def _resolve_database_url(prefer_direct: bool = False) -> str:
         else ("DATABASE_URL", "POSTGRES_URL")
     )
     for key in candidates:
-        value = os.environ.get(key, "").strip()
+        value = _clean_database_url(os.environ.get(key, ""))
         if value:
             return value
     return ""
