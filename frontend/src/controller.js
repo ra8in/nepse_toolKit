@@ -1,12 +1,8 @@
-(() => {
+import { getRouteView, TAB_PATHS } from "./routes.js";
+
+export function createToolkitController({ navigate }) {
   const PAGE_KEYS = ["home", "calculator", "announcements"];
   const TAB_KEYS = ["buysell", "adjustment", "dividend", "averaging"];
-  const TAB_PATHS = {
-    buysell: "/calculator",
-    adjustment: "/calculator/adjustment",
-    dividend: "/calculator/dividend",
-    averaging: "/calculator/averaging",
-  };
   const DIVIDENDS_PAGE_SIZE = 50;
 
   const state = {
@@ -89,11 +85,7 @@
     try {
       const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       if (current === targetPath) return;
-      if (replace) {
-        history.replaceState(null, "", targetPath);
-      } else {
-        history.pushState(null, "", targetPath);
-      }
+      navigate(targetPath, { replace });
     } catch {
       // ignore if history API restricted
     }
@@ -106,19 +98,24 @@
   }
 
   function switchPage(pageKey, { updateUrl = true, replace = false } = {}) {
-    if (!PAGE_KEYS.includes(pageKey)) return;
+    const routedPages = ["companies", "company"];
+    if (!PAGE_KEYS.includes(pageKey) && !routedPages.includes(pageKey)) return;
     closeRowActionMenu();
     state.page = pageKey;
     for (const key of PAGE_KEYS) {
-      const btn = document.getElementById(`nav-${key}`);
+      const button = document.getElementById(`nav-${key}`);
       const section = document.getElementById(`page-${key}`);
       const active = key === pageKey;
-      btn?.classList.toggle("active", active);
-      if (btn && key !== "home") {
-        btn.setAttribute("aria-current", active ? "page" : "false");
+      button?.classList.toggle("active", active);
+      if (button && key !== "home") {
+        button.setAttribute("aria-current", active ? "page" : "false");
       }
       if (section) section.hidden = !active;
     }
+    const companiesButton = document.getElementById("nav-companies");
+    const companiesActive = routedPages.includes(pageKey);
+    companiesButton?.classList.toggle("active", companiesActive);
+    companiesButton?.setAttribute("aria-current", companiesActive ? "page" : "false");
     if (updateUrl) {
       updateBrowserUrl(getPagePath(pageKey), { replace });
     }
@@ -129,10 +126,10 @@
     state.tab = tabKey;
     switchPage("calculator", { updateUrl: false });
     for (const key of TAB_KEYS) {
-      const btn = document.getElementById(`tab-${key}`);
+      const button = document.getElementById(`tab-${key}`);
       const panel = document.getElementById(`panel-${key}`);
       const active = key === tabKey;
-      btn?.setAttribute("aria-selected", active ? "true" : "false");
+      button?.setAttribute("aria-selected", active ? "true" : "false");
       if (panel) panel.hidden = !active;
     }
     if (updateUrl) {
@@ -171,39 +168,18 @@
     }
   }
 
-  function parseRouteCandidate(rawPath) {
-    const cleaned = String(rawPath || "")
-      .replace(/^\/+|\/+$/g, "")
-      .toLowerCase();
-    if (!cleaned || cleaned === "home" || cleaned === "index.html") {
-      return { page: "home", tab: null };
-    }
-    if (cleaned === "announcements" || cleaned === "latest-dividends" || cleaned === "dividends") {
-      return { page: "announcements", tab: null };
-    }
-    if (cleaned === "calculator" || cleaned === "calculator/buy-sell" || cleaned === "calculator/buysell" || cleaned === "buysell") {
-      return { page: "calculator", tab: "buysell" };
-    }
-    if (cleaned === "calculator/adjustment" || cleaned === "adjustment") {
-      return { page: "calculator", tab: "adjustment" };
-    }
-    if (cleaned === "calculator/dividend" || cleaned === "dividend") {
-      return { page: "calculator", tab: "dividend" };
-    }
-    if (cleaned === "calculator/averaging" || cleaned === "averaging") {
-      return { page: "calculator", tab: "averaging" };
-    }
-    return { page: "home", tab: null };
-  }
-
   function applyRoute(routePath, queryString, { updateUrl = false, replace = false } = {}) {
-    const { page, tab } = parseRouteCandidate(routePath);
+    const { page, tab } = getRouteView(routePath);
     if (page === "home") {
       switchPage("home", { updateUrl, replace });
       return;
     }
     if (page === "announcements") {
       switchPage("announcements", { updateUrl, replace });
+      return;
+    }
+    if (page === "companies" || page === "company") {
+      switchPage(page, { updateUrl, replace });
       return;
     }
 
@@ -240,8 +216,12 @@
     switchTab(targetTab, { updateUrl, replace });
   }
 
-  function resolveRouteAndPrefill() {
-    const searchParams = new URLSearchParams(window.location.search);
+  function resolveRouteAndPrefill(
+    pathname = window.location.pathname,
+    search = window.location.search,
+    hash = window.location.hash
+  ) {
+    const searchParams = new URLSearchParams(String(search).replace(/^\?/, ""));
     const redirectedPath = searchParams.get("p");
     if (redirectedPath) {
       searchParams.delete("p");
@@ -252,24 +232,32 @@
       return;
     }
 
-    const rawHash = window.location.hash.replace(/^#/, "");
+    const rawHash = String(hash).replace(/^#/, "");
     if (rawHash) {
       const [hashRoute, hashQuery = ""] = rawHash.split("?");
-      const { page, tab } = parseRouteCandidate(hashRoute);
+      const { page, tab, symbol } = getRouteView(hashRoute);
       const canonicalPath =
-        page === "home" ? "/" : page === "announcements" ? "/announcements" : TAB_PATHS[tab || "buysell"];
+        page === "home"
+          ? "/"
+          : page === "announcements"
+            ? "/announcements"
+            : page === "companies"
+              ? "/companies"
+              : page === "company"
+                ? `/company/${encodeURIComponent(symbol)}`
+                : TAB_PATHS[tab || "buysell"];
       const canonicalUrl = hashQuery ? `${canonicalPath}?${hashQuery}` : canonicalPath;
       updateBrowserUrl(canonicalUrl, { replace: true });
       applyRoute(canonicalPath, hashQuery, { updateUrl: false });
       return;
     }
 
-    applyRoute(window.location.pathname, window.location.search.replace(/^\?/, ""), { updateUrl: false });
+    applyRoute(pathname, String(search).replace(/^\?/, ""), { updateUrl: false });
   }
 
   function navigateToRoute(href) {
     const url = new URL(href, window.location.origin);
-    applyRoute(url.pathname, url.search.replace(/^\?/, ""), { updateUrl: true, replace: false });
+    navigate(`${url.pathname}${url.search}${url.hash}`);
   }
 
   function clearErrors(form, banner) {
@@ -1193,6 +1181,16 @@
       return true;
     });
 
+    const prioritizeExactSymbol = (items) => {
+      if (!q) return items;
+      return [...items].sort((left, right) => {
+        const leftExact = String(left.symbol || "").toUpperCase() === q;
+        const rightExact = String(right.symbol || "").toUpperCase() === q;
+        if (leftExact === rightExact) return 0;
+        return leftExact ? -1 : 1;
+      });
+    };
+
     const sortMode = state.dividends.bookCloseSort;
     if (sortMode !== "none") {
       const today = getNepalTodayYmd();
@@ -1205,7 +1203,7 @@
         return !bc || bc >= today;
       });
 
-      return [...activeList].sort((a, b) => {
+      const sortedList = [...activeList].sort((a, b) => {
         const aBc = a.book_close_date || "";
         const bBc = b.book_close_date || "";
         if (aBc && !bBc) return -1;
@@ -1216,8 +1214,9 @@
         }
         return String(b.announcement_date || "").localeCompare(String(a.announcement_date || ""));
       });
+      return prioritizeExactSymbol(sortedList);
     }
-    return list;
+    return prioritizeExactSymbol(list);
   }
 
   function setDividendsFilter(filterType) {
@@ -1498,7 +1497,7 @@
             <td>
               <div class="sym-cell">
                 <div class="sym-top">
-                  <span class="sym-ticker">${v.symbol}</span>
+                  <a class="sym-ticker sym-ticker-link" href="/company/${v.symbol}" data-route="/company/${v.symbol}">${v.symbol}</a>
                   ${v.headerBadges}
                 </div>
                 <span class="sym-name" title="${v.companyName}">${v.companyName}</span>
@@ -1542,7 +1541,7 @@
             <div class="div-card-head">
               <div class="sym-cell">
                 <div class="sym-top">
-                  <span class="sym-ticker">${v.symbol}</span>
+                  <a class="sym-ticker sym-ticker-link" href="/company/${v.symbol}" data-route="/company/${v.symbol}">${v.symbol}</a>
                   ${v.headerBadges}
                 </div>
                 <span class="sym-name">${v.companyName}</span>
@@ -1806,13 +1805,12 @@
   }
 
   // --- EVENT WIRING ---
-  document.querySelectorAll("[data-route]").forEach((link) => {
-    link.addEventListener("click", (e) => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-      e.preventDefault();
-      navigateToRoute(link.getAttribute("href") || link.dataset.route || "/");
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    });
+  document.addEventListener("click", (e) => {
+    const link = e.target.closest?.("[data-route]");
+    if (!link || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigateToRoute(link.getAttribute("href") || link.dataset.route || "/");
+    window.scrollTo({ top: 0, behavior: "smooth" });
   });
 
   TAB_KEYS.forEach((key) => {
@@ -2059,9 +2057,10 @@
   renderDividendStandby();
   renderAvgRows();
   renderAveragingStandby();
-  resolveRouteAndPrefill();
-  window.addEventListener("popstate", resolveRouteAndPrefill);
-  window.addEventListener("hashchange", resolveRouteAndPrefill);
   loadRates();
   loadSavedDividends();
-})();
+
+  return {
+    resolveLocation: resolveRouteAndPrefill,
+  };
+}

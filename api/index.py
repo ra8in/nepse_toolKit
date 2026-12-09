@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
@@ -207,31 +207,35 @@ async def run_dividends_cron() -> JSONResponse:
         )
 
 
-PUBLIC_DIR = ROOT_DIR / "public"
-INDEX_HTML = PUBLIC_DIR / "index.html"
+FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
+FRONTEND_INDEX = FRONTEND_DIST_DIR / "index.html"
 
 
 @app.get("/home", include_in_schema=False)
 @app.get("/announcements", include_in_schema=False)
 @app.get("/dividends", include_in_schema=False)
 @app.get("/latest-dividends", include_in_schema=False)
+@app.get("/companies", include_in_schema=False)
+@app.get("/company/{symbol}", include_in_schema=False)
 @app.get("/calculator", include_in_schema=False)
 @app.get("/calculator/{subpath:path}", include_in_schema=False)
 @app.get("/buysell", include_in_schema=False)
 @app.get("/adjustment", include_in_schema=False)
 @app.get("/dividend", include_in_schema=False)
 @app.get("/averaging", include_in_schema=False)
-def serve_frontend_page(request: Request) -> Response:
-    """Serve frontend HTML for clean /path routes (keeping /api/* strictly for backend API)."""
-    if INDEX_HTML.exists():
-        return FileResponse(
-            INDEX_HTML,
-            headers={"Cache-Control": "no-cache, must-revalidate"},
+def serve_frontend_page(request: Request, symbol: str | None = None) -> Response:
+    """Serve the built React app for local deep links."""
+    if not FRONTEND_INDEX.exists():
+        raise HTTPException(
+            status_code=503,
+            detail="Frontend build is missing. Run `npm --prefix frontend run build` or use the Vite dev server.",
         )
-    query = f"&{request.url.query}" if request.url.query else ""
-    return RedirectResponse(url=f"/?p={request.url.path}{query}", status_code=307)
+    return FileResponse(
+        FRONTEND_INDEX,
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
 
 
-# Serve static frontend files locally; on Vercel, CDN serves public/ directly.
-if PUBLIC_DIR.exists() and not os.environ.get("VERCEL"):
-    app.mount("/", StaticFiles(directory=str(PUBLIC_DIR), html=True), name="public")
+# Serve the built React app locally when available. During development, use Vite.
+if FRONTEND_DIST_DIR.exists() and not os.environ.get("VERCEL"):
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")

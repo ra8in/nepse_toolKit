@@ -1,5 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "cd frontend && npm ci",
+  "buildCommand": "cd frontend && npm run build",
+  "outputDirectory": "frontend/dist",
   "headers": [
     {
       "source": "/",
@@ -18,7 +21,30 @@
           "value": "public, max-age=0, must-revalidate"
         }
       ]
+    },
+    {
+      "source": "/assets/:path*",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
     }
+  ],
+  "rewrites": [
+    { "source": "/home", "destination": "/index.html" },
+    { "source": "/announcements", "destination": "/index.html" },
+    { "source": "/dividends", "destination": "/index.html" },
+    { "source": "/latest-dividends", "destination": "/index.html" },
+    { "source": "/companies", "destination": "/index.html" },
+    { "source": "/company/:symbol", "destination": "/index.html" },
+    { "source": "/calculator", "destination": "/index.html" },
+    { "source": "/calculator/:subpath*", "destination": "/index.html" },
+    { "source": "/buysell", "destination": "/index.html" },
+    { "source": "/adjustment", "destination": "/index.html" },
+    { "source": "/dividend", "destination": "/index.html" },
+    { "source": "/averaging", "destination": "/index.html" }
   ],
   "schedules": {
     "dividends-morning": {
