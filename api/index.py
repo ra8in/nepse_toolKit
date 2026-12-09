@@ -18,6 +18,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from api.db import load_local_env_defaults  # noqa: E402
+
+load_local_env_defaults()
+
 from api.calculator import (  # noqa: E402
     AdjustmentRequest,
     AdjustmentResponse,
@@ -34,6 +38,7 @@ from api.calculator import (  # noqa: E402
     get_rates_metadata,
 )
 from api.dividends import (  # noqa: E402
+    DatabaseUnavailableError,
     DividendService,
     ReloadCooldownError,
 )
@@ -154,9 +159,12 @@ def post_averaging(payload: AveragingRequest) -> AveragingResponse:
 
 @app.get("/api/dividends")
 async def get_saved_dividends() -> JSONResponse:
-    """Return latest saved dividends from Neon or configured fallback storage."""
-    data = await dividend_service.get_saved_dividends()
-    return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
+    """Return latest saved dividends from Neon."""
+    try:
+        data = await dividend_service.get_saved_dividends()
+        return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
+    except DatabaseUnavailableError as exc:
+        return JSONResponse(status_code=503, content={"message": str(exc)})
 
 
 @app.post("/api/dividends/reload")
@@ -168,6 +176,8 @@ async def post_reload_dividends(
     try:
         data = await dividend_service.reload_live(symbol=symbol)
         return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
+    except DatabaseUnavailableError as exc:
+        return JSONResponse(status_code=503, content={"message": str(exc)})
     except ReloadCooldownError as exc:
         return JSONResponse(
             status_code=429,
@@ -193,10 +203,15 @@ async def post_reload_dividends(
     dependencies=[Depends(verify_cron_secret)],
 )
 async def run_dividends_cron() -> JSONResponse:
-    """Scheduled update: fetch latest NEPSE disclosures + batch and persist dividends.json."""
+    """Scheduled update: fetch latest NEPSE disclosures and persist them in Neon."""
     try:
         result = await dividend_service.run_scheduled_update()
         return JSONResponse(status_code=200, content=result)
+    except DatabaseUnavailableError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "failed", "message": str(exc)},
+        )
     except Exception as exc:
         return JSONResponse(
             status_code=502,

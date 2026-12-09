@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from api import db
-from api.dividends import DividendService, DividendStore
+from api.dividends import DatabaseUnavailableError, DividendService, DividendStore
 
 
 class _FakeCursor:
@@ -67,6 +67,17 @@ class _FakeCursor:
             self._rows = list(self.state["selected_actions"])
         elif normalized.startswith("UPDATE sync_state SET last_reload_at"):
             self._rows = [{"id": 1}] if self.state.get("allow_reserve", True) else []
+        elif normalized.startswith("INSERT INTO sync_state ( id, batch_cursor,"):
+            self.state["sync_state"]["batch_cursor"] = params[0]
+            self.state["sync_state"]["total_companies"] = params[1]
+            self.state["sync_state"]["last_full_success_at"] = params[2]
+            self._rows = [dict(self.state["sync_state"])]
+        elif normalized.startswith("INSERT INTO sync_state (id, last_full_success_at"):
+            self.state["sync_state"]["last_full_success_at"] = params[0]
+            self._rows = [dict(self.state["sync_state"])]
+        elif normalized.startswith("DELETE FROM corporate_actions AS ca"):
+            self.state["cleanup_params"].append(params)
+            self._rows = []
         elif normalized.startswith("SELECT GREATEST"):
             self._rows = [{"remaining": self.state.get("remaining_cooldown", 0)}]
         else:
@@ -104,6 +115,7 @@ def _patch_fake_db(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "connect_kwargs": [],
         "company_ids": {},
         "fy_ids": {},
+        "cleanup_params": [],
         "sync_state": {
             "batch_cursor": 25,
             "total_companies": 240,
@@ -146,7 +158,7 @@ def test_migrate_database_runs_schema_with_direct_connection(monkeypatch):
     assert any("INSERT INTO schema_migrations" in sql for sql, _ in state["queries"])
 
 
-def test_save_and_seed_bundled_snapshot_match_columns_and_deduplicate(monkeypatch):
+def test_save_snapshot_matches_columns_and_deduplicates(monkeypatch):
     state = _patch_fake_db(monkeypatch)
     saved = db.save_dividend_snapshot(
         {
@@ -195,14 +207,27 @@ def test_save_and_seed_bundled_snapshot_match_columns_and_deduplicate(monkeypatc
     assert saved["items_saved"] == 3
     assert saved["source"] == "neon"
 
-    state["queries"].clear()
-    seeded_count = db.seed_bundled_snapshot()
-    assert seeded_count >= 500
-
-
 def test_load_dividend_snapshot_formats_rows(monkeypatch):
     state = _patch_fake_db(monkeypatch)
+    # Untouched empty sync_state + no actions -> None
+    state["sync_state"] = {
+        "batch_cursor": 0,
+        "total_companies": 0,
+        "last_full_success_at": None,
+    }
     assert db.load_dividend_snapshot() is None
+
+    # Progressed sync_state with 0 actions -> preserves batch_cursor and last_updated
+    state["sync_state"] = {
+        "batch_cursor": 25,
+        "total_companies": 240,
+        "last_full_success_at": dt.datetime(2026, 12, 9, 5, 0, tzinfo=dt.timezone.utc),
+    }
+    empty_progressed = db.load_dividend_snapshot()
+    assert empty_progressed is not None
+    assert empty_progressed["items"] == []
+    assert empty_progressed["batch_cursor"] == 25
+    assert empty_progressed["total_companies"] == 240
 
     state["selected_actions"] = [
         {
@@ -233,21 +258,169 @@ def test_load_dividend_snapshot_formats_rows(monkeypatch):
     assert loaded["items"][0]["ltp"] == 548.0
 
 
+def test_save_snapshot_preserves_cursor_and_guards_status_and_duplicates(monkeypatch):
+    state = _patch_fake_db(monkeypatch)
+    saved = db.save_dividend_snapshot(
+        {
+            "last_updated": "2026-12-09T06:00:00+00:00",
+            "batch_cursor": 0,
+            "total_companies": 0,
+            "items": [
+                # Approved dividend + right followed by lower-status proposed duplicate & right-only duplicate
+                {
+                    "symbol": "NABIL",
+                    "company_name": "Nabil Bank Limited",
+                    "fiscal_year": "2082-2083",
+                    "bonus_percent": 10.0,
+                    "cash_percent": 5.0,
+                    "right_percent": 50.0,
+                    "status": "approved",
+                    "source_kind": "corporate_action",
+                    "announcement_date": "2026-12-01",
+                },
+                {
+                    "symbol": "NABIL",
+                    "company_name": "NABIL",
+                    "fiscal_year": "2082-2083",
+                    "bonus_percent": 10.0,
+                    "cash_percent": 5.0,
+                    "right_percent": 50.0,
+                    "status": "proposed",
+                    "source_kind": "disclosure",
+                    "announcement_date": "2026-12-01",
+                },
+                {
+                    "symbol": "NABIL",
+                    "company_name": "NABIL",
+                    "fiscal_year": "2082-2083",
+                    "bonus_percent": 0.0,
+                    "cash_percent": 0.0,
+                    "right_percent": 50.0,
+                    "status": "proposed",
+                    "source_kind": "disclosure",
+                    "announcement_date": "2026-12-01",
+                },
+            ],
+        },
+        update_cursor=False,
+    )
+
+    # update_cursor=False keeps existing sync_state cursor/total_companies intact
+    assert saved["batch_cursor"] == 25
+    assert saved["total_companies"] == 240
+    # Combined + duplicate right collapse into 1 dividend + 1 right = 2 rows
+    assert saved["items_saved"] == 2
+    # FY-enriched rows trigger cleanup of any obsolete fiscal_year_id IS NULL duplicates
+    assert len(state["cleanup_params"]) == 1
+
+    company_sql = next(sql for sql, _ in state["queries"] if "INSERT INTO companies" in sql)
+    assert "EXCLUDED.name <> EXCLUDED.symbol" in company_sql
+
+    action_sql, action_params = next(
+        (sql, params) for sql, params in state["queries"] if "INSERT INTO corporate_actions" in sql
+    )
+    assert "CASE corporate_actions.status WHEN 'approved' THEN 3" in action_sql
+    # Proposed duplicate did not overwrite approved status/amounts/source_kind
+    assert action_params[4] == Decimal("10.0")
+    assert action_params[8] == "approved"
+    assert action_params[9] == "corporate_action"
+
+
+def test_load_local_env_defaults_handles_quotes_and_comments(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env.local"
+    env_file.write_text(
+        "\n".join(
+            [
+                '# comment',
+                'TEST_ENV_QUOTED="postgres://user:pass#1@host/db"',
+                "TEST_ENV_UNQUOTED=postgres://host/db # inline comment",
+                "TEST_ENV_INNER_QUOTE=abc'def",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for key in ("TEST_ENV_QUOTED", "TEST_ENV_UNQUOTED", "TEST_ENV_INNER_QUOTE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(db, "API_DIR", tmp_path / "api")
+
+    db.load_local_env_defaults()
+    assert db.os.environ["TEST_ENV_QUOTED"] == "postgres://user:pass#1@host/db"
+    assert db.os.environ["TEST_ENV_UNQUOTED"] == "postgres://host/db"
+    assert db.os.environ["TEST_ENV_INNER_QUOTE"] == "abc'def"
+    for key in ("TEST_ENV_QUOTED", "TEST_ENV_UNQUOTED", "TEST_ENV_INNER_QUOTE"):
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.mark.anyio
-async def test_dividend_store_falls_back_cleanly_when_neon_load_fails(monkeypatch):
+async def test_dividend_store_surfaces_neon_failures_without_file_fallback(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-pooler/neondb")
+    monkeypatch.setattr("api.dividends.load_dividend_snapshot", lambda: None)
+    store = DividendStore(cache_ttl_seconds=60)
+    empty = await store.load()
+    assert empty["items"] == []
+    assert empty["source"] == "neon"
+    assert empty["last_updated"] is None
+
+    # Successful save invalidates stale memory cache
+    monkeypatch.setattr(
+        "api.dividends.save_dividend_snapshot",
+        lambda snapshot, **_kwargs: {
+            "last_updated": snapshot["last_updated"],
+            "batch_cursor": 0,
+            "total_companies": 0,
+            "items_saved": 0,
+            "source": "neon",
+        },
+    )
+    await store.save({"last_updated": "2026-12-09T05:00:00+00:00", "items": []})
+    assert store._memory_snapshot is None
+
+    monkeypatch.setattr(
+        "api.dividends.save_dividend_snapshot",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("write failed")),
+    )
+    with pytest.raises(DatabaseUnavailableError, match="Could not save dividend data to Neon"):
+        await store.save({"last_updated": "2026-12-09T05:00:00+00:00", "items": []})
+
     monkeypatch.setattr(
         "api.dividends.load_dividend_snapshot",
         lambda: (_ for _ in ()).throw(RuntimeError("relation corporate_actions does not exist")),
     )
     store = DividendStore(cache_ttl_seconds=0)
-    data = await store.load()
-    assert len(data["items"]) > 0
-    assert data["source"] != "neon"
+    with pytest.raises(DatabaseUnavailableError, match="Could not read dividend data from Neon"):
+        await store.load()
 
     service = DividendService(store=store)
     monkeypatch.setattr(
         "api.dividends.get_reload_cooldown_remaining",
         lambda _seconds: (_ for _ in ()).throw(RuntimeError("relation sync_state does not exist")),
     )
-    assert await service._get_cooldown_remaining() == 0
+    with pytest.raises(DatabaseUnavailableError, match="Could not read the reload cooldown from Neon"):
+        await service._get_cooldown_remaining()
+
+
+def test_sync_database_runs_full_pass_across_batches(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-pooler/neondb")
+    calls = []
+
+    async def fake_run_scheduled_update(self, batch_size: int = 25):
+        idx = len(calls)
+        calls.append(batch_size)
+        return {
+            "status": "updated",
+            "last_updated": "2026-12-09T06:00:00+00:00",
+            "fetched_records": 5,
+            "total_items": 5 * (idx + 1),
+            "next_cursor": (idx + 1) * batch_size % 120,
+            "total_companies": 120,
+            "errors": 0,
+            "source": "neon",
+        }
+
+    monkeypatch.setattr(DividendService, "run_scheduled_update", fake_run_scheduled_update)
+    summary = db.sync_database(batch_size=50)
+    # ceil(120 / 50) == 3 batches
+    assert calls == [50, 50, 50]
+    assert summary["batches_run"] == 3
+    assert summary["total_items"] == 15
+    assert summary["total_companies"] == 120

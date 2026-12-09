@@ -1,15 +1,12 @@
-"""Latest NEPSE dividends fetcher, smart parser, Vercel Blob persistence, and reload cooldown."""
+"""Latest NEPSE dividends fetcher, parser, Neon persistence, and reload cooldown."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -23,21 +20,10 @@ from api.db import (
     save_dividend_snapshot,
 )
 
-NPT_OFFSET = timezone(timedelta(hours=5, minutes=45))
-BLOB_PATHNAME = "dividends.json"
 logger = logging.getLogger("nepse.dividends")
 RELOAD_COOLDOWN_SECONDS = 180  # 3 minutes cooldown between live NEPSE reloads
 DEFAULT_BATCH_SIZE = 25
 MAX_STORED_ITEMS = 600
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-TEMP_CACHE_PATH = Path("/tmp/nepse_toolkit_dividends.json")
-LOCAL_CACHE_PATH = (
-    TEMP_CACHE_PATH
-    if os.environ.get("VERCEL")
-    else ROOT_DIR / ".cache" / "dividends.json"
-)
-BUNDLED_DATA_PATH = Path(__file__).resolve().parent / "data" / "dividends.json"
 
 _SYMBOL_IN_HEADLINE_RE = re.compile(r"\[([A-Za-z]+)\]\s*$")
 _ALPHA_SYMBOL_RE = re.compile(r"^[A-Za-z]+$")
@@ -695,51 +681,70 @@ def _merge_one(
     prev = merged.get(key)
     if not prev:
         merged[key] = _enrich_timing_and_ltp(item, ltp_map)
-        return
+    else:
+        combined = dict(prev)
+        if item.get("company_name") and item["company_name"] != item["symbol"]:
+            combined["company_name"] = item["company_name"]
 
-    combined = dict(prev)
-    if item.get("company_name") and item["company_name"] != item["symbol"]:
-        combined["company_name"] = item["company_name"]
+        for pct_field in ("bonus_percent", "cash_percent", "right_percent"):
+            new_val = _to_float(item.get(pct_field))
+            old_val = _to_float(prev.get(pct_field))
+            if new_val > 0 and (old_val == 0 or item.get("source_kind") != "corporate_action"):
+                combined[pct_field] = new_val
 
-    for pct_field in ("bonus_percent", "cash_percent", "right_percent"):
-        new_val = _to_float(item.get(pct_field))
-        old_val = _to_float(prev.get(pct_field))
-        if new_val > 0 and (old_val == 0 or item.get("source_kind") != "corporate_action"):
-            combined[pct_field] = new_val
+        if item.get("cash_is_per_share"):
+            combined["cash_is_per_share"] = True
 
-    if item.get("cash_is_per_share"):
-        combined["cash_is_per_share"] = True
+        if item.get("book_close_date"):
+            # Only attach book close if valid relative to combined announcement date
+            valid_bc = parse_and_validate_book_close(
+                item["book_close_date"], combined.get("announcement_date")
+            )
+            if valid_bc:
+                combined["book_close_date"] = valid_bc
 
-    if item.get("book_close_date"):
-        # Only attach book close if valid relative to combined announcement date
-        valid_bc = parse_and_validate_book_close(
-            item["book_close_date"], combined.get("announcement_date")
-        )
-        if valid_bc:
-            combined["book_close_date"] = valid_bc
+        if item.get("announcement_date"):
+            prev_dt = (prev.get("announcement_date") or "", prev.get("announcement_time") or "")
+            new_dt = (item.get("announcement_date") or "", item.get("announcement_time") or "")
+            if not prev.get("announcement_date") or new_dt > prev_dt:
+                combined["announcement_date"] = item["announcement_date"]
+                combined["announcement_time"] = item.get("announcement_time")
 
-    if item.get("announcement_date"):
-        prev_dt = (prev.get("announcement_date") or "", prev.get("announcement_time") or "")
-        new_dt = (item.get("announcement_date") or "", item.get("announcement_time") or "")
-        if not prev.get("announcement_date") or new_dt > prev_dt:
-            combined["announcement_date"] = item["announcement_date"]
-            combined["announcement_time"] = item.get("announcement_time")
+        if item.get("ltp") and float(item["ltp"]) > 0:
+            combined["ltp"] = item["ltp"]
 
-    if item.get("ltp") and float(item["ltp"]) > 0:
-        combined["ltp"] = item["ltp"]
+        if item.get("headline") and not combined.get("headline"):
+            combined["headline"] = item["headline"]
 
-    if item.get("headline") and not combined.get("headline"):
-        combined["headline"] = item["headline"]
+        prev_rank = _STATUS_RANK.get(prev.get("status", "proposed"), 1)
+        new_rank = _STATUS_RANK.get(item.get("status", "proposed"), 1)
+        if new_rank >= prev_rank:
+            combined["status"] = item.get("status", "proposed")
+            combined["status_label"] = item.get("status_label", "Proposed")
 
-    prev_rank = _STATUS_RANK.get(prev.get("status", "proposed"), 1)
-    new_rank = _STATUS_RANK.get(item.get("status", "proposed"), 1)
-    if new_rank >= prev_rank:
-        combined["status"] = item.get("status", "proposed")
-        combined["status_label"] = item.get("status_label", "Proposed")
+        if mark_live:
+            combined["is_live"] = True
+        merged[key] = _enrich_timing_and_ltp(combined, ltp_map)
 
-    if mark_live:
-        combined["is_live"] = True
-    merged[key] = _enrich_timing_and_ltp(combined, ltp_map)
+    right_key = f"{key}:right"
+    if (
+        not key.endswith(":right")
+        and right_key in merged
+        and _to_float(merged[key].get("right_percent")) > 0
+    ):
+        extra_right = merged.pop(right_key)
+        if extra_right.get("book_close_date") and not merged[key].get("book_close_date"):
+            valid_bc = parse_and_validate_book_close(
+                extra_right["book_close_date"], merged[key].get("announcement_date")
+            )
+            if valid_bc:
+                merged[key]["book_close_date"] = valid_bc
+                _enrich_timing_and_ltp(merged[key], ltp_map)
+        if _STATUS_RANK.get(extra_right.get("status", "proposed"), 1) > _STATUS_RANK.get(
+            merged[key].get("status", "proposed"), 1
+        ):
+            merged[key]["status"] = extra_right["status"]
+            merged[key]["status_label"] = extra_right.get("status_label", "Proposed")
 
 
 def merge_announcements(
@@ -775,87 +780,47 @@ def merge_announcements(
     return sorted_items[:max_items]
 
 
-def _blob_configured() -> bool:
-    """Return True when Vercel Blob token (default or custom prefix) or OIDC store ID exists."""
-    if (
-        os.environ.get("BLOB_READ_WRITE_TOKEN")
-        or os.environ.get("VERCEL_BLOB_READ_WRITE_TOKEN")
-        or os.environ.get("BLOB_STORE_ID")
-    ):
-        return True
-    for key, val in os.environ.items():
-        if key.endswith("_READ_WRITE_TOKEN") and val.strip().startswith("vercel_blob_rw_"):
-            os.environ["BLOB_READ_WRITE_TOKEN"] = val.strip()
-            return True
-    return False
-
-
-def _load_bundled_snapshot() -> dict[str, Any]:
-    """Load bundled NEPSE announcements dataset when Blob or local cache is not yet initialized."""
-    if BUNDLED_DATA_PATH.exists():
-        try:
-            data = json.loads(BUNDLED_DATA_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("items"), list):
-                data.setdefault("source", "nepse_saved")
-                return data
-        except Exception:
-            pass
-    return {
-        "last_updated": None,
-        "batch_cursor": 0,
-        "total_companies": 0,
-        "source": "empty",
-        "items": [],
-    }
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when the required Neon database is missing or unavailable."""
 
 
 class DividendStore:
-    """Persist announcements in Neon when configured, with legacy storage as fallback."""
+    """Persist and load announcements in Neon."""
 
     def __init__(self, cache_ttl_seconds: int = 60) -> None:
         self.cache_ttl_seconds = cache_ttl_seconds
         self._memory_snapshot: dict[str, Any] | None = None
         self._memory_expires_at: float = 0.0
-        self._resolved_access: str | None = os.environ.get("BLOB_ACCESS")
 
     def invalidate_memory_cache(self) -> None:
         self._memory_snapshot = None
         self._memory_expires_at = 0.0
 
-    async def load(self) -> dict[str, Any]:
-        """Load saved dividends.json without calling NEPSE."""
+    async def load(self, *, bypass_cache: bool = False) -> dict[str, Any]:
+        """Load saved announcements from Neon without calling NEPSE."""
+        if not database_configured():
+            raise DatabaseUnavailableError("DATABASE_URL is required for dividend storage.")
+
         now = time.monotonic()
-        if self._memory_snapshot is not None and now < self._memory_expires_at:
+        if not bypass_cache and self._memory_snapshot is not None and now < self._memory_expires_at:
             return self._memory_snapshot
 
-        data: dict[str, Any] | None = None
-        if database_configured():
-            try:
-                data = await asyncio.to_thread(load_dividend_snapshot)
-                if data is not None:
-                    data["source"] = "neon"
-            except Exception as exc:
-                logger.warning("Failed to load dividends from Neon; falling back to local snapshot: %s", exc)
-                data = None
-
-        if data is None and _blob_configured() and not database_configured():
-            data = await self._load_from_blob()
-
-        for cache_path, cache_source in (
-            (LOCAL_CACHE_PATH, "temp_cache" if os.environ.get("VERCEL") and LOCAL_CACHE_PATH == TEMP_CACHE_PATH else "local_cache"),
-            (TEMP_CACHE_PATH, "temp_cache"),
-        ):
-            if data is None and cache_path.exists():
-                try:
-                    parsed = json.loads(cache_path.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-                        parsed["source"] = cache_source
-                        data = parsed
-                except Exception:
-                    data = None
+        try:
+            data = await asyncio.to_thread(load_dividend_snapshot)
+        except Exception as exc:
+            logger.exception("Failed to load dividend data from Neon")
+            raise DatabaseUnavailableError("Could not read dividend data from Neon.") from exc
 
         if data is None:
-            data = _load_bundled_snapshot()
+            data = {
+                "last_updated": None,
+                "batch_cursor": 0,
+                "total_companies": 0,
+                "source": "neon",
+                "items": [],
+            }
+        else:
+            data["source"] = "neon"
 
         self._memory_snapshot = data
         self._memory_expires_at = now + self.cache_ttl_seconds
@@ -873,108 +838,33 @@ class DividendStore:
             "items": clean_items,
         }
 
-    def save_local_cache(self, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """Write clean snapshot to local cache, falling back to /tmp if filesystem is read-only."""
+    async def save(
+        self, snapshot: dict[str, Any], *, update_cursor: bool = True
+    ) -> dict[str, Any]:
+        """Persist an updated snapshot to Neon."""
+        if not database_configured():
+            raise DatabaseUnavailableError("DATABASE_URL is required for dividend storage.")
+
         payload = self._build_storage_payload(snapshot)
-        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
         try:
-            LOCAL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            LOCAL_CACHE_PATH.write_text(serialized, encoding="utf-8")
-            payload["source"] = (
-                "temp_cache"
-                if os.environ.get("VERCEL") and LOCAL_CACHE_PATH == TEMP_CACHE_PATH
-                else "local_cache"
+            saved = await asyncio.to_thread(
+                save_dividend_snapshot, payload, update_cursor=update_cursor
             )
-        except OSError:
-            TEMP_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            TEMP_CACHE_PATH.write_text(serialized, encoding="utf-8")
-            payload["source"] = "temp_cache"
-        self._memory_snapshot = payload
-        self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
+        except Exception as exc:
+            logger.exception("Failed to save dividend data to Neon")
+            raise DatabaseUnavailableError("Could not save dividend data to Neon.") from exc
+
+        payload.update(
+            {
+                "last_updated": saved["last_updated"],
+                "batch_cursor": saved["batch_cursor"],
+                "total_companies": saved["total_companies"],
+                "source": "neon",
+            }
+        )
+        # Invalidate cache so subsequent reads reflect canonical Neon merges/state.
+        self.invalidate_memory_cache()
         return payload
-
-    async def save(self, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """Persist an updated snapshot to Neon or the existing Blob/local store."""
-        payload = self._build_storage_payload(snapshot)
-
-        if database_configured():
-            saved = await asyncio.to_thread(save_dividend_snapshot, payload)
-            payload.update(
-                {
-                    "last_updated": saved["last_updated"],
-                    "batch_cursor": saved["batch_cursor"],
-                    "total_companies": saved["total_companies"],
-                    "source": "neon",
-                }
-            )
-            self._memory_snapshot = payload
-            self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
-            return payload
-
-        raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-        if _blob_configured():
-            await self._save_to_blob(raw_bytes)
-            payload["source"] = "vercel_blob"
-            self._memory_snapshot = payload
-            self._memory_expires_at = time.monotonic() + self.cache_ttl_seconds
-            return payload
-
-        return self.save_local_cache(payload)
-
-    async def _load_from_blob(self) -> dict[str, Any] | None:
-        from vercel import blob
-        from vercel.blob.errors import BlobAccessError, BlobNotFoundError
-
-        access_order = (
-            [self._resolved_access]
-            if self._resolved_access in ("public", "private")
-            else ["public", "private"]
-        )
-        for access in access_order:
-            try:
-                res = await blob.get_blob(BLOB_PATHNAME, access=access)  # type: ignore[arg-type]
-                self._resolved_access = access
-                parsed = json.loads(res.body.decode("utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
-                    parsed["source"] = "vercel_blob"
-                    return parsed
-                return None
-            except BlobNotFoundError:
-                return None
-            except BlobAccessError:
-                continue
-            except Exception:
-                return None
-        return None
-
-    async def _save_to_blob(self, body: bytes) -> None:
-        from vercel import blob
-        from vercel.blob.errors import BlobAccessError
-
-        access_order = (
-            [self._resolved_access]
-            if self._resolved_access in ("public", "private")
-            else ["public", "private"]
-        )
-        last_err: Exception | None = None
-        for access in access_order:
-            try:
-                await blob.put_blob(
-                    BLOB_PATHNAME,
-                    body,
-                    access=access,  # type: ignore[arg-type]
-                    content_type="application/json",
-                    add_random_suffix=False,
-                    allow_overwrite=True,
-                )
-                self._resolved_access = access
-                return
-            except BlobAccessError as exc:
-                last_err = exc
-                continue
-        if last_err is not None:
-            raise last_err
 
 
 class NepseDividendFetcher:
@@ -1220,25 +1110,17 @@ class DividendService:
         self.store = store or DividendStore()
         self.fetcher = fetcher or NepseDividendFetcher()
         self.cooldown_seconds = cooldown_seconds
-        self._last_reload_monotonic: float | None = None
-
-    def cooldown_remaining(self) -> int:
-        """Return remaining cooldown seconds (0 when reload is allowed)."""
-        if self._last_reload_monotonic is None:
-            return 0
-        elapsed = time.monotonic() - self._last_reload_monotonic
-        remaining = int(self.cooldown_seconds - elapsed)
-        return max(0, remaining)
 
     async def _get_cooldown_remaining(self) -> int:
-        if database_configured():
-            try:
-                return await asyncio.to_thread(
-                    get_reload_cooldown_remaining, self.cooldown_seconds
-                )
-            except Exception as exc:
-                logger.warning("Failed to check reload cooldown in Neon; falling back to process state: %s", exc)
-        return self.cooldown_remaining()
+        if not database_configured():
+            raise DatabaseUnavailableError("DATABASE_URL is required for dividend storage.")
+        try:
+            return await asyncio.to_thread(
+                get_reload_cooldown_remaining, self.cooldown_seconds
+            )
+        except Exception as exc:
+            logger.exception("Failed to read the reload cooldown from Neon")
+            raise DatabaseUnavailableError("Could not read the reload cooldown from Neon.") from exc
 
     async def get_saved_dividends(self) -> dict[str, Any]:
         """Return saved dividend data without touching NEPSE."""
@@ -1246,7 +1128,7 @@ class DividendService:
         return {
             "last_updated": data.get("last_updated"),
             "reloaded_at": None,
-            "source": data.get("source", "nepse_saved"),
+            "source": data.get("source", "neon"),
             "cooldown_seconds": self.cooldown_seconds,
             "cooldown_remaining_seconds": await self._get_cooldown_remaining(),
             "total_companies": data.get("total_companies", 0),
@@ -1263,18 +1145,20 @@ class DividendService:
         if remaining > 0:
             raise ReloadCooldownError(remaining)
 
-        if database_configured():
+        if not database_configured():
+            raise DatabaseUnavailableError("DATABASE_URL is required for dividend storage.")
+        try:
             remaining = await asyncio.to_thread(
                 reserve_reload_slot, self.cooldown_seconds
             )
-            if remaining > 0:
-                raise ReloadCooldownError(remaining)
+        except Exception as exc:
+            logger.exception("Failed to reserve the reload cooldown in Neon")
+            raise DatabaseUnavailableError("Could not reserve the reload cooldown in Neon.") from exc
+        if remaining > 0:
+            raise ReloadCooldownError(remaining)
 
-        saved = await self.store.load()
+        saved = await self.store.load(bypass_cache=True)
         existing_items = saved.get("items", [])
-
-        # Reserve cooldown before upstream call to prevent burst retries
-        self._last_reload_monotonic = time.monotonic()
 
         ltp_map: dict[str, float] | None = None
         raw_disclosures: list[dict[str, Any]] = []
@@ -1295,46 +1179,21 @@ class DividendService:
             resolve_book_close_from_news(merged, raw_disclosures)
 
         last_updated = saved.get("last_updated")
-        source = saved.get("source", "nepse_saved")
+        source = saved.get("source", "neon")
+        total_companies = saved.get("total_companies", 0)
         was_saved = False
         if fresh:
             snapshot_payload = {
                 "last_updated": utc_now_iso(),
                 "batch_cursor": saved.get("batch_cursor", 0),
-                "total_companies": saved.get("total_companies", 0),
+                "total_companies": total_companies,
                 "items": merged,
             }
-            try:
-                updated = await self.store.save(snapshot_payload)
-                last_updated = updated["last_updated"]
-                source = updated["source"]
-                was_saved = True
-                if source == "temp_cache":
-                    logger.warning(
-                        "Saved %s live reload to temporary /tmp cache; connect Vercel Blob for persistent storage.",
-                        clean_symbol or "disclosures",
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Persistent save failed during live reload (%s): %s.",
-                    clean_symbol or "disclosures",
-                    exc,
-                )
-                if not database_configured():
-                    try:
-                        updated = self.store.save_local_cache(snapshot_payload)
-                        last_updated = updated["last_updated"]
-                        source = updated["source"]
-                        was_saved = True
-                    except Exception as cache_exc:
-                        logger.error(
-                            "Failed to save live reload fallback cache (%s): %s",
-                            clean_symbol or "disclosures",
-                            cache_exc,
-                        )
-                        was_saved = False
-                else:
-                    was_saved = False
+            updated = await self.store.save(snapshot_payload, update_cursor=False)
+            last_updated = updated["last_updated"]
+            source = updated["source"]
+            total_companies = updated["total_companies"]
+            was_saved = True
 
         return {
             "last_updated": last_updated,
@@ -1345,13 +1204,13 @@ class DividendService:
             "source": source,
             "cooldown_seconds": self.cooldown_seconds,
             "cooldown_remaining_seconds": self.cooldown_seconds,
-            "total_companies": saved.get("total_companies", 0),
+            "total_companies": total_companies,
             "items": merged,
         }
 
     async def run_scheduled_update(self, batch_size: int = DEFAULT_BATCH_SIZE) -> dict[str, Any]:
         """Run a scheduled NEPSE batch and persist it only after a successful fetch."""
-        saved = await self.store.load()
+        saved = await self.store.load(bypass_cache=True)
         existing_items = saved.get("items", [])
         cursor = int(saved.get("batch_cursor", 0))
 
@@ -1375,7 +1234,8 @@ class DividendService:
                 "batch_cursor": batch_result.get("next_cursor", 0),
                 "total_companies": total_companies,
                 "items": merged,
-            }
+            },
+            update_cursor=True,
         )
         return {
             "status": "updated",

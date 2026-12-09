@@ -11,7 +11,7 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
   - Paginated (50 entries per page) with FY badges, status tags (`Proposed`, `AGM Notice`, `Approved`), and live LTP display.
   - Per-row three-dot action menu (`⋮`) to pre-fill **Calculate Dividend**, **Adjust Bonus Price**, or **Adjust Right Price**.
   - Cooldown-protected **Reload** (`180s` cooldown, full feed or single symbol lookup) that merges and saves live NEPSE records into storage.
-- **Company profile (`/company/:symbol`)** - Current saved LTP and dividend/right-share history, with links to prefilled calculators.
+- **Company profile (`/company/:symbol`)** - Current saved LTP, corporate-action history with announcement date/time and book-close details, and a `⋮` menu for prefilled calculators.
 - **Calculators (`/calculator`)**:
   - **Buy / Sell (`/calculator`)** - Net payable/receivable, NEPSE tiered broker commission slabs (`0.36%` down to `0.24%`, min Rs 10), `0.015%` SEBON fee, `Rs 25` CDSC DP charge, Individual/Institutional CGT (`5%`, `3.75%`, `10%`), and exact break-even sell price.
   - **Price Adjustment (`/calculator/adjustment`)** - Separate **Bonus Share** and **Right Share** post-book-close price adjustments.
@@ -26,7 +26,7 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
 - `POST /api/adjustment` - Bonus or Right price adjustment calculation.
 - `POST /api/dividend` - Dividend tax and unit calculation.
 - `POST /api/averaging` - Multi-lot WACC calculation.
-- `GET /api/dividends` - Returns saved NEPSE announcements from Neon when `DATABASE_URL` is set, otherwise the existing Blob/bundled/local storage.
+- `GET /api/dividends` - Returns saved NEPSE announcements from Neon (`DATABASE_URL` is required).
 - `POST /api/dividends/reload` - Cooldown-protected live NEPSE fetch (`{"symbol": "..."}` optional).
 - `GET|POST /api/dividends/cron` - Scheduled full/batch NEPSE sync protected by `Authorization: Bearer <CRON_SECRET>`.
 
@@ -35,22 +35,21 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
 ## Production Configuration (Vercel)
 
 1. Create a **Neon** PostgreSQL project—either via **Vercel Marketplace** (Dashboard → Project → **Storage** / **Integrations** → **Neon Postgres**, or `vercel install neon`), or directly in the [Neon Console](https://console.neon.tech). Keep its region close to the Vercel Function region; if Vercel uses `iad1`, pick `aws-us-east-1`.
-2. Install the updated backend requirements into `.venv` and apply the schema + import `api/data/dividends.json` once from a local checkout using the **direct** (unpooled) connection URL:
+2. Install the backend requirements into `.venv` and apply the schema from a local checkout. Set `DATABASE_URL` in your ignored local `.env` file, or pull it from Vercel with `vercel env pull .env.local`:
 
    ```bash
    uv pip install --python .venv/bin/python -r requirements.txt
-   read -rsp 'Paste Neon direct connection URL: ' DATABASE_URL
-   printf '\n'
-   export DATABASE_URL
-   .venv/bin/python -m api.db migrate --seed
-   unset DATABASE_URL
+   .venv/bin/python -m api.db migrate
+   .venv/bin/python -m api.db sync
    ```
 
-3. If you added Neon manually instead of via Vercel Marketplace, copy the **pooled** connection string from Neon’s **Connect** dialog (its hostname contains `-pooler`), add it as `DATABASE_URL` in Vercel **Project Settings → Environment Variables** for **Production**, and redeploy so new functions pick it up. (Vercel Marketplace Neon injects `DATABASE_URL` and `DATABASE_URL_UNPOOLED` automatically; if you pull them locally with `vercel env pull .env.local`, `python -m api.db migrate --seed` automatically prefers `DATABASE_URL_UNPOOLED`.)
+   The tables start empty in a new database. Run `python -m api.db sync` once to backfill active equities from NEPSE into Neon, or use the app's **Reload** action / scheduled cron endpoint to sync updates over time. Existing Neon records remain in the database; the bundled JSON snapshot is no longer used.
+
+3. If you added Neon manually instead of via Vercel Marketplace, copy the **pooled** connection string from Neon’s **Connect** dialog (its hostname contains `-pooler`), add it as `DATABASE_URL` in Vercel **Project Settings → Environment Variables** for **Production**, and redeploy so new functions pick it up. (Vercel Marketplace Neon injects `DATABASE_URL` and `DATABASE_URL_UNPOOLED` automatically; migrations prefer `DATABASE_URL_UNPOOLED` when available.)
 4. Set `CRON_SECRET` in Vercel Environment Variables to authorize `/api/dividends/cron`.
 5. `vercel.json` configures twice-daily Vercel Schedules (`15 4 * * *` and `15 12 * * *` UTC) targeting `POST /api/dividends/cron`.
 
-Keep both connection URLs out of git and chat. When `DATABASE_URL` is configured, the API reads and writes announcements in Neon; without it, the existing Blob/bundled/local storage remains active.
+Keep connection URLs out of git and chat. Dividend reads and writes require Neon; the app does not fall back to Blob, local files, or a bundled snapshot. API requests and responses still use JSON, and NEPSE's upstream endpoints also return JSON.
 
 ## Local Development & Tests
 
@@ -64,6 +63,8 @@ npm --prefix frontend install
 ```
 
 Run the API and frontend in separate terminals:
+
+The API loads `.env.local` or `.env` for local development. Set `DATABASE_URL` there to enable dividend reads and writes.
 
 ```bash
 .venv/bin/uvicorn api.index:app --reload --reload-dir api

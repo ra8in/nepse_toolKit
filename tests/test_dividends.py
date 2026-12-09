@@ -1,9 +1,9 @@
-"""Unit and API tests for NEPSE Latest Dividends, Blob storage, cooldown, and cron auth."""
+"""Unit and API tests for NEPSE Latest Dividends, Neon persistence, cooldown, and cron auth."""
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+import copy
+import time
 import pytest
 from fastapi.testclient import TestClient
 
@@ -379,40 +379,71 @@ class FakeFetcher:
 
 
 @pytest.fixture
-def isolated_dividend_service(tmp_path, monkeypatch):
-    cache_file = tmp_path / "dividends.json"
-    cache_file.write_text(
-        json.dumps(
-            {
-                "last_updated": "2026-12-08T04:15:00+00:00",
-                "batch_cursor": 0,
-                "total_companies": 281,
-                "items": [
-                    {
-                        "symbol": "OLDCO",
-                        "company_name": "Old Company",
-                        "fiscal_year": "2082-2083",
-                        "bonus_percent": 5.0,
-                        "cash_percent": 5.0,
-                        "right_percent": 0.0,
-                        "book_close_date": "2026-12-10",
-                        "announcement_date": "2026-12-01",
-                        "status": "proposed",
-                        "status_label": "Proposed",
-                        "source_kind": "disclosure",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+def isolated_dividend_service(monkeypatch):
+    state = {
+        "snapshot": {
+            "last_updated": "2026-12-08T04:15:00+00:00",
+            "batch_cursor": 0,
+            "total_companies": 281,
+            "source": "neon",
+            "items": [
+                {
+                    "symbol": "OLDCO",
+                    "company_name": "Old Company",
+                    "fiscal_year": "2082-2083",
+                    "bonus_percent": 5.0,
+                    "cash_percent": 5.0,
+                    "right_percent": 0.0,
+                    "book_close_date": "2026-12-10",
+                    "announcement_date": "2026-12-01",
+                    "status": "proposed",
+                    "status_label": "Proposed",
+                    "source_kind": "disclosure",
+                }
+            ],
+        },
+        "reload_at": None,
+        "save_calls": [],
+    }
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test:test@localhost/test")
+    monkeypatch.setattr(
+        "api.dividends.load_dividend_snapshot",
+        lambda: copy.deepcopy(state["snapshot"]),
     )
-    monkeypatch.setattr("api.dividends.LOCAL_CACHE_PATH", cache_file)
-    monkeypatch.setattr("api.dividends.TEMP_CACHE_PATH", tmp_path / "tmp_dividends.json")
-    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
-    monkeypatch.delenv("VERCEL_BLOB_READ_WRITE_TOKEN", raising=False)
-    monkeypatch.delenv("BLOB_STORE_ID", raising=False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.delenv("POSTGRES_URL", raising=False)
+
+    def fake_save(snapshot, *, update_cursor: bool = True):
+        state["save_calls"].append({"update_cursor": update_cursor})
+        prev_cursor = state["snapshot"].get("batch_cursor", 0)
+        prev_total = state["snapshot"].get("total_companies", 0)
+        saved = copy.deepcopy(snapshot)
+        if not update_cursor:
+            saved["batch_cursor"] = prev_cursor
+            saved["total_companies"] = prev_total
+        state["snapshot"] = saved
+        return {
+            "last_updated": saved["last_updated"],
+            "batch_cursor": saved.get("batch_cursor", 0),
+            "total_companies": saved.get("total_companies", 0),
+            "items_saved": len(saved.get("items", [])),
+            "source": "neon",
+        }
+
+    def fake_cooldown(seconds):
+        if state["reload_at"] is None:
+            return 0
+        return max(0, int(state["reload_at"] + seconds - time.monotonic()))
+
+    def fake_reserve(seconds):
+        remaining = fake_cooldown(seconds)
+        if remaining:
+            return remaining
+        state["reload_at"] = time.monotonic()
+        return 0
+
+    monkeypatch.setattr("api.dividends.save_dividend_snapshot", fake_save)
+    monkeypatch.setattr("api.dividends.get_reload_cooldown_remaining", fake_cooldown)
+    monkeypatch.setattr("api.dividends.reserve_reload_slot", fake_reserve)
 
     fake_fetcher = FakeFetcher()
     service = DividendService(
@@ -421,7 +452,7 @@ def isolated_dividend_service(tmp_path, monkeypatch):
         cooldown_seconds=180,
     )
     monkeypatch.setattr(index_mod, "dividend_service", service)
-    return service, fake_fetcher, cache_file
+    return service, fake_fetcher, state
 
 
 def test_get_dividends_never_calls_nepse(isolated_dividend_service):
@@ -435,9 +466,9 @@ def test_get_dividends_never_calls_nepse(isolated_dividend_service):
 
 
 def test_reload_enforces_cooldown_and_saves_merged_records(isolated_dividend_service):
-    service, fetcher, cache_file = isolated_dividend_service
+    service, fetcher, state = isolated_dividend_service
 
-    # First live reload succeeds and saves merged records to cache/Blob
+    # First live reload succeeds and persists merged records to Neon.
     res = client.post("/api/dividends/reload", json={})
     assert res.status_code == 200
     body = res.json()
@@ -447,8 +478,8 @@ def test_reload_enforces_cooldown_and_saves_merged_records(isolated_dividend_ser
     assert body["items"][0]["symbol"] == "TESTCO"
     assert body["items"][0]["is_live"] is True
 
-    # Saved file must now include TESTCO cleanly (without transient is_live marker)
-    saved_after = json.loads(cache_file.read_text(encoding="utf-8"))
+    # Neon rows must omit the transient is_live response marker.
+    saved_after = state["snapshot"]
     assert saved_after["items"][0]["symbol"] == "TESTCO"
     assert "is_live" not in saved_after["items"][0]
     assert any(item["symbol"] == "OLDCO" for item in saved_after["items"])
@@ -466,12 +497,12 @@ def test_reload_enforces_cooldown_and_saves_merged_records(isolated_dividend_ser
 
 
 def test_reload_single_symbol_and_invalid_symbol_check(isolated_dividend_service):
-    service, fetcher, _ = isolated_dividend_service
+    service, fetcher, state = isolated_dividend_service
 
     bad = client.post("/api/dividends/reload", json={"symbol": "BAD SYMBOL!"})
     assert bad.status_code == 404
     assert fetcher.calls == 0
-    assert service.cooldown_remaining() == 0
+    assert state["reload_at"] is None
 
     ok = client.post("/api/dividends/reload", json={"symbol": "NABIL"})
     assert ok.status_code == 200
@@ -481,7 +512,7 @@ def test_reload_single_symbol_and_invalid_symbol_check(isolated_dividend_service
 
 
 def test_reload_failure_keeps_saved_list_intact(isolated_dividend_service):
-    _, fetcher, cache_file = isolated_dividend_service
+    _, fetcher, _ = isolated_dividend_service
     fetcher.should_fail = True
 
     res = client.post("/api/dividends/reload", json={})
@@ -498,6 +529,7 @@ def test_frontend_page_routes_serve_html_and_keep_api():
         "/announcements",
         "/dividends",
         "/latest-dividends",
+        "/company/NABIL",
         "/calculator",
         "/calculator/adjustment",
         "/calculator/dividend",
@@ -519,7 +551,7 @@ def test_frontend_page_routes_serve_html_and_keep_api():
 
 
 def test_cron_requires_secret_and_preserves_list_on_failure(isolated_dividend_service, monkeypatch):
-    _, fetcher, cache_file = isolated_dividend_service
+    _, fetcher, state = isolated_dividend_service
 
     # Unconfigured CRON_SECRET fails closed with 503
     monkeypatch.delenv("CRON_SECRET", raising=False)
@@ -550,76 +582,123 @@ def test_cron_requires_secret_and_preserves_list_on_failure(isolated_dividend_se
     )
     assert ok.status_code == 200
     assert ok.json()["status"] == "updated"
-    saved_after = json.loads(cache_file.read_text(encoding="utf-8"))
+    saved_after = state["snapshot"]
     assert saved_after["items"][0]["symbol"] == "TESTCO"
+    assert state["save_calls"][-1]["update_cursor"] is True
 
 
-@pytest.mark.anyio
-async def test_vercel_blob_store_reads_writes_with_private_fallback(monkeypatch):
-    from vercel import blob as vercel_blob
-    from vercel.blob.errors import BlobAccessError
-
-    stored = {}
-
-    async def fake_put(pathname, body, *, access, **kwargs):
-        if access == "public":
-            raise BlobAccessError("Store is private")
-        stored["pathname"] = pathname
-        stored["body"] = body
-        stored["access"] = access
-        stored["kwargs"] = kwargs
-        return type("PutRes", (), {"url": "https://example.blob.vercel-storage.com/dividends.json"})()
-
-    async def fake_get(pathname, *, access):
-        if access == "public":
-            raise BlobAccessError("Store is private")
-        return type("GetRes", (), {"body": stored["body"]})()
-
+def test_missing_database_url_returns_503_across_endpoints(isolated_dividend_service, monkeypatch):
+    _, fetcher, _ = isolated_dividend_service
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("POSTGRES_URL", raising=False)
-    monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "vercel_blob_rw_test_123")
-    monkeypatch.setattr(vercel_blob, "put_blob", fake_put)
-    monkeypatch.setattr(vercel_blob, "get_blob", fake_get)
+    monkeypatch.setenv("CRON_SECRET", "super-secret-token-123")
 
-    store = DividendStore(cache_ttl_seconds=0)
-    await store.save({"last_updated": "2026-12-08T12:00:00+00:00", "items": [{"symbol": "GVL"}]})
-    assert stored["pathname"] == "dividends.json"
-    assert stored["access"] == "private"
-    assert stored["kwargs"]["allow_overwrite"] is True
-    assert stored["kwargs"]["add_random_suffix"] is False
+    get_res = client.get("/api/dividends")
+    assert get_res.status_code == 503
+    assert "DATABASE_URL" in get_res.json()["message"]
 
-    loaded = await store.load()
-    assert loaded["source"] == "vercel_blob"
-    assert loaded["items"][0]["symbol"] == "GVL"
+    reload_res = client.post("/api/dividends/reload", json={})
+    assert reload_res.status_code == 503
+    assert "DATABASE_URL" in reload_res.json()["message"]
+
+    cron_res = client.post(
+        "/api/dividends/cron",
+        headers={"Authorization": "Bearer super-secret-token-123"},
+    )
+    assert cron_res.status_code == 503
+    assert cron_res.json()["status"] == "failed"
+    assert fetcher.calls == 0
 
 
-def test_blob_oidc_detection_and_readonly_fallback(tmp_path, monkeypatch):
-    from api.dividends import _blob_configured
+def test_get_dividends_empty_db_returns_empty_neon_response(isolated_dividend_service, monkeypatch):
+    monkeypatch.setattr("api.dividends.load_dividend_snapshot", lambda: None)
+    res = client.get("/api/dividends")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["source"] == "neon"
+    assert data["last_updated"] is None
+    assert data["items"] == []
 
-    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
-    monkeypatch.delenv("VERCEL_BLOB_READ_WRITE_TOKEN", raising=False)
-    monkeypatch.delenv("BLOB_STORE_ID", raising=False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    monkeypatch.delenv("POSTGRES_URL", raising=False)
-    assert _blob_configured() is False
 
-    # OIDC mode (BLOB_STORE_ID without BLOB_READ_WRITE_TOKEN) must be recognized
-    monkeypatch.setenv("BLOB_STORE_ID", "store_oidc_123")
-    assert _blob_configured() is True
-    monkeypatch.delenv("BLOB_STORE_ID", raising=False)
+def test_reload_and_cron_bypass_stale_cache_and_preserve_cursor(isolated_dividend_service, monkeypatch):
+    _, fetcher, state = isolated_dividend_service
+    cached_store = DividendStore(cache_ttl_seconds=60)
+    service = DividendService(
+        store=cached_store,
+        fetcher=fetcher,
+        cooldown_seconds=180,
+    )
+    monkeypatch.setattr(index_mod, "dividend_service", service)
 
-    # Custom-prefixed Vercel Blob token (*_READ_WRITE_TOKEN) must be auto-detected
-    monkeypatch.setenv("NEPSE_READ_WRITE_TOKEN", "vercel_blob_rw_custom_secret")
-    assert _blob_configured() is True
-    monkeypatch.delenv("NEPSE_READ_WRITE_TOKEN", raising=False)
-    monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
+    # Warm the 60s in-memory cache with batch_cursor=0
+    assert client.get("/api/dividends").status_code == 200
 
-    # Read-only LOCAL_CACHE_PATH falls back cleanly to writable TEMP_CACHE_PATH
-    temp_file = tmp_path / "fallback_dividends.json"
-    monkeypatch.setattr("api.dividends.TEMP_CACHE_PATH", temp_file)
-    monkeypatch.setattr("api.dividends.LOCAL_CACHE_PATH", Path("/proc/readonly/dividends.json"))
-    store = DividendStore(cache_ttl_seconds=0)
-    saved = store.save_local_cache({"last_updated": "2026-12-08T12:00:00+00:00", "items": [{"symbol": "KBL"}]})
-    assert saved["source"] == "temp_cache"
-    assert json.loads(temp_file.read_text(encoding="utf-8"))["items"][0]["symbol"] == "KBL"
+    # Simulate another container advancing Neon sync_state to batch_cursor=75
+    state["snapshot"]["batch_cursor"] = 75
+    state["snapshot"]["total_companies"] = 281
+
+    # Reload must bypass stale cache and keep batch_cursor=75 intact
+    reload_res = client.post("/api/dividends/reload", json={})
+    assert reload_res.status_code == 200
+    assert reload_res.json()["total_companies"] == 281
+    assert state["save_calls"][-1]["update_cursor"] is False
+    assert state["snapshot"]["batch_cursor"] == 75
+
+    # Cron must also bypass stale cache (reading cursor=75 instead of cached 0)
+    seen_cursors = []
+    orig_fetch_batch = fetcher.fetch_batch
+
+    async def spy_fetch_batch(cursor: int = 0, batch_size: int = 25):
+        seen_cursors.append(cursor)
+        return await orig_fetch_batch(cursor=cursor, batch_size=batch_size)
+
+    monkeypatch.setattr(fetcher, "fetch_batch", spy_fetch_batch)
+    monkeypatch.setenv("CRON_SECRET", "super-secret-token-123")
+    cron_res = client.post(
+        "/api/dividends/cron",
+        headers={"Authorization": "Bearer super-secret-token-123"},
+    )
+    assert cron_res.status_code == 200
+    assert seen_cursors == [75]
+    assert state["save_calls"][-1]["update_cursor"] is True
+
+
+def test_merge_absorbs_orphan_right_only_record_when_combined_arrives():
+    existing = [
+        {
+            "symbol": "NABIL",
+            "company_name": "Nabil Bank Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 0.0,
+            "cash_percent": 0.0,
+            "right_percent": 50.0,
+            "book_close_date": "2026-12-20",
+            "announcement_date": "2026-12-01",
+            "status": "agm_notice",
+            "status_label": "AGM Notice",
+            "source_kind": "agm",
+        }
+    ]
+    incoming = [
+        {
+            "symbol": "NABIL",
+            "company_name": "Nabil Bank Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 10.0,
+            "cash_percent": 5.0,
+            "right_percent": 50.0,
+            "book_close_date": None,
+            "announcement_date": "2026-12-05",
+            "status": "proposed",
+            "status_label": "Proposed",
+            "source_kind": "disclosure",
+        }
+    ]
+    merged = merge_announcements(existing, incoming)
+    assert len(merged) == 1
+    assert merged[0]["bonus_percent"] == 10.0
+    assert merged[0]["cash_percent"] == 5.0
+    assert merged[0]["right_percent"] == 50.0
+    assert merged[0]["book_close_date"] == "2026-12-20"
+    assert merged[0]["status"] == "agm_notice"
 

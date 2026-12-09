@@ -22,7 +22,8 @@ export function createToolkitController({ navigate }) {
       items: [],
       lastUpdated: null,
       reloadedAt: null,
-      source: "nepse_saved",
+      source: "neon",
+      loadError: false,
       filterType: "dividends",
       bookCloseSort: "none", // 'none' | 'soon' | 'open'
       search: "",
@@ -1138,14 +1139,17 @@ export function createToolkitController({ navigate }) {
   function renderDividendsMeta() {
     const meta = document.getElementById("dividends-meta");
     if (!meta) return;
+    if (state.dividends.loadError) {
+      meta.innerHTML =
+        '<span>Saved announcements unavailable</span><span class="meta-pill">Database Unavailable</span>';
+      return;
+    }
     const sourceLabels = {
-      vercel_blob: "Vercel Blob",
-      local_cache: "Local Cache",
-      temp_cache: "NEPSE Synced",
+      neon: state.dividends.lastUpdated ? "NEPSE Synced" : "Neon DB",
       nepse_saved: "NEPSE Synced",
       nepse_live: "Live Check",
     };
-    const sourceTag = sourceLabels[state.dividends.source] || "Saved";
+    const sourceTag = sourceLabels[state.dividends.source] || "Neon DB";
     const parts = [
       `<span>Last updated: ${escapeHtml(formatNptTime(state.dividends.lastUpdated))}</span>`,
       `<span class="meta-pill">${escapeHtml(sourceTag)}</span>`,
@@ -1479,7 +1483,13 @@ export function createToolkitController({ navigate }) {
     const pageRows = rows.slice(startIdx, endIdx);
     const views = pageRows.map((item, idx) => buildDividendRowView(item, idx, { isRightTab }));
 
-    const emptyMsg = `No matching ${isRightTab ? "right share" : "dividend"} announcements found.`;
+    const emptyMsg = state.dividends.loadError
+      ? "Unable to load saved dividend announcements."
+      : state.dividends.items.length === 0 &&
+          !state.dividends.lastUpdated &&
+          !state.dividends.search.trim()
+        ? "No announcements synced yet. Click Reload to fetch live NEPSE disclosures."
+        : `No matching ${isRightTab ? "right share" : "dividend"} announcements found.`;
     const colSpan = isRightTab ? 6 : 8;
 
     const tableRows =
@@ -1632,24 +1642,37 @@ export function createToolkitController({ navigate }) {
   }
 
   async function loadSavedDividends() {
+    const errBanner = document.getElementById("dividends-error");
     try {
       const res = await fetch("/api/dividends");
-      if (!res.ok) throw new Error("Failed to load dividends");
-      const data = await res.json();
-      state.dividends.items = Array.isArray(data.items) ? data.items : [];
-      state.dividends.lastUpdated = data.last_updated || null;
-      state.dividends.source = data.source || "nepse_saved";
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(
+          data?.message || data?.detail || "Unable to load saved dividend announcements right now."
+        );
+      }
+      state.dividends.items = Array.isArray(data?.items) ? data.items : [];
+      state.dividends.lastUpdated = data?.last_updated || null;
+      state.dividends.source = data?.source || "neon";
+      state.dividends.loadError = false;
       state.dividends.page = 1;
-      if (data.cooldown_remaining_seconds > 0) {
+      if (errBanner) {
+        errBanner.hidden = true;
+        errBanner.textContent = "";
+      }
+      if (data?.cooldown_remaining_seconds > 0) {
         startCooldown(data.cooldown_remaining_seconds);
       }
       renderDividendsList();
-    } catch {
-      const errBanner = document.getElementById("dividends-error");
+    } catch (err) {
+      state.dividends.loadError = true;
+      state.dividends.items = [];
       if (errBanner) {
-        errBanner.textContent = "Unable to load saved dividend announcements right now.";
+        errBanner.textContent =
+          err?.message || "Unable to load saved dividend announcements right now.";
         errBanner.hidden = false;
       }
+      renderDividendsList();
     }
   }
 
@@ -1692,6 +1715,7 @@ export function createToolkitController({ navigate }) {
       state.dividends.lastUpdated = data.last_updated || state.dividends.lastUpdated;
       state.dividends.reloadedAt = data.reloaded_at || new Date().toISOString();
       state.dividends.source = data.source || state.dividends.source;
+      state.dividends.loadError = false;
       if (data.cooldown_remaining_seconds > 0) {
         startCooldown(data.cooldown_remaining_seconds);
       }

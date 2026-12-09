@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import json
+import asyncio
 import os
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -12,7 +12,6 @@ from typing import Any
 
 API_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = API_DIR / "schema.sql"
-BUNDLED_DATA_PATH = API_DIR / "data" / "dividends.json"
 SCHEMA_VERSION = 1
 STATUS_LABELS = {
     "proposed": "Proposed",
@@ -139,7 +138,34 @@ def _action_rows(item: dict[str, Any]) -> list[tuple[str, Decimal | None, Decima
     return rows
 
 
-def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+def _preserve_rank_column(column: str, *, allow_ca_overwrite: bool = False) -> str:
+    """Build an ON CONFLICT update expression that never lets lower-status rows downgrade data."""
+    curr_rank = (
+        "CASE corporate_actions.status WHEN 'approved' THEN 3 WHEN 'agm_notice' THEN 2 ELSE 1 END"
+    )
+    new_rank = (
+        "CASE EXCLUDED.status WHEN 'approved' THEN 3 WHEN 'agm_notice' THEN 2 ELSE 1 END"
+    )
+    if allow_ca_overwrite:
+        return (
+            f"CASE WHEN ({curr_rank}) <= ({new_rank}) THEN EXCLUDED.{column} "
+            f"ELSE corporate_actions.{column} END"
+        )
+    return (
+        f"CASE "
+        f"WHEN ({curr_rank}) > ({new_rank}) "
+        f"THEN COALESCE(corporate_actions.{column}, EXCLUDED.{column}) "
+        f"WHEN EXCLUDED.source_kind = 'corporate_action' "
+        f"AND COALESCE(corporate_actions.{column}, 0) <> 0 "
+        f"THEN corporate_actions.{column} "
+        f"ELSE COALESCE(EXCLUDED.{column}, corporate_actions.{column}) "
+        f"END"
+    )
+
+
+def save_dividend_snapshot(
+    snapshot: dict[str, Any], *, update_cursor: bool = True
+) -> dict[str, Any]:
     """Upsert normalized companies, fiscal years, prices, and actions atomically."""
     items = snapshot.get("items", [])
     if not isinstance(items, list):
@@ -153,6 +179,12 @@ def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     prices: dict[str, Decimal] = {}
     prepared_actions_by_key: dict[tuple[str, str], tuple[Any, ...]] = {}
     action_sequences: dict[tuple[str, str, str], int] = {}
+    fy_dedup_by_amount: dict[
+        tuple[str, str, str, Decimal | None, Decimal | None, Decimal | None], str
+    ] = {}
+    fy_cleanup_keys: set[
+        tuple[str, str, Decimal | None, Decimal | None, Decimal | None, date | None]
+    ] = set()
     status_rank = {"proposed": 1, "agm_notice": 2, "approved": 3}
 
     for item in items:
@@ -184,12 +216,22 @@ def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         headline = str(item.get("headline") or "") or None
 
         for action_type, bonus, cash, right_percent in _action_rows(item):
-            seq_key = (symbol, fy_bs or "", action_type)
-            sequence_no = action_sequences.get(seq_key, 0) + 1
-            action_sequences[seq_key] = sequence_no
             if fy_bs:
-                dedup_key = f"{fy_bs}:{action_type}:{sequence_no}"
+                amount_sig = (symbol, fy_bs, action_type, bonus, cash, right_percent)
+                if amount_sig in fy_dedup_by_amount:
+                    dedup_key = fy_dedup_by_amount[amount_sig]
+                    sequence_no = int(dedup_key.rsplit(":", 1)[1])
+                else:
+                    seq_key = (symbol, fy_bs, action_type)
+                    sequence_no = action_sequences.get(seq_key, 0) + 1
+                    action_sequences[seq_key] = sequence_no
+                    dedup_key = f"{fy_bs}:{action_type}:{sequence_no}"
+                    fy_dedup_by_amount[amount_sig] = dedup_key
+                fy_cleanup_keys.add(
+                    (symbol, action_type, bonus, cash, right_percent, announcement_date)
+                )
             else:
+                sequence_no = 1
                 dedup_key = ":".join(
                     (
                         "unknown",
@@ -224,16 +266,27 @@ def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
             if existing is None:
                 prepared_actions_by_key[key] = candidate
             else:
-                keep_new_status = status_rank.get(status, 1) >= status_rank.get(existing[8], 1)
+                new_rank = status_rank.get(status, 1)
+                old_rank = status_rank.get(existing[8], 1)
+                keep_new_status = new_rank >= old_rank
+                prefer_new_amounts = new_rank > old_rank or (
+                    new_rank == old_rank and source_kind != "corporate_action"
+                )
                 prepared_actions_by_key[key] = (
                     symbol,
                     fy_bs or existing[1],
                     action_type,
                     existing[3],
-                    bonus if bonus is not None else existing[4],
-                    cash if cash is not None else existing[5],
+                    (bonus if bonus is not None else existing[4])
+                    if prefer_new_amounts
+                    else (existing[4] if existing[4] is not None else bonus),
+                    (cash if cash is not None else existing[5])
+                    if prefer_new_amounts
+                    else (existing[5] if existing[5] is not None else cash),
                     candidate[6] or existing[6],
-                    right_percent if right_percent is not None else existing[7],
+                    (right_percent if right_percent is not None else existing[7])
+                    if prefer_new_amounts
+                    else (existing[7] if existing[7] is not None else right_percent),
                     status if keep_new_status else existing[8],
                     source_kind if keep_new_status else existing[9],
                     announcement_date or existing[10],
@@ -256,7 +309,13 @@ def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                     INSERT INTO companies (symbol, name)
                     VALUES """ + _bulk_placeholders(len(company_rows), 2) + """
                     ON CONFLICT (symbol) DO UPDATE
-                        SET name = EXCLUDED.name, updated_at = now()
+                        SET name = CASE
+                            WHEN EXCLUDED.name <> EXCLUDED.symbol
+                              OR companies.name = companies.symbol
+                            THEN EXCLUDED.name
+                            ELSE companies.name
+                        END,
+                        updated_at = now()
                     RETURNING id, symbol
                     """,
                     [value for row in company_rows for value in row],
@@ -287,6 +346,34 @@ def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                         SET ltp = EXCLUDED.ltp, fetched_at = EXCLUDED.fetched_at
                     """,
                     [value for row in price_rows for value in row],
+                )
+
+            cleanup_rows = [
+                (company_ids[sym], action_type, bonus, cash, right_percent, ann_date)
+                for (sym, action_type, bonus, cash, right_percent, ann_date) in fy_cleanup_keys
+                if sym in company_ids
+            ]
+            if cleanup_rows:
+                cleanup_tuple = "(%s::BIGINT, %s, %s::NUMERIC, %s::NUMERIC, %s::NUMERIC, %s::DATE)"
+                cleanup_values = ", ".join([cleanup_tuple] * len(cleanup_rows))
+                cur.execute(
+                    f"""
+                    DELETE FROM corporate_actions AS ca
+                    USING (VALUES {cleanup_values})
+                        AS v(company_id, action_type, bonus_percent, cash_percent, right_percent, announcement_date)
+                    WHERE ca.fiscal_year_id IS NULL
+                      AND ca.company_id = v.company_id
+                      AND ca.action_type = v.action_type
+                      AND ca.bonus_percent IS NOT DISTINCT FROM v.bonus_percent
+                      AND ca.cash_percent IS NOT DISTINCT FROM v.cash_percent
+                      AND ca.right_percent IS NOT DISTINCT FROM v.right_percent
+                      AND (
+                          ca.announcement_date IS NULL
+                          OR v.announcement_date IS NULL
+                          OR ABS(ca.announcement_date - v.announcement_date) <= 120
+                      )
+                    """,
+                    [value for row in cleanup_rows for value in row],
                 )
 
             action_rows = [
@@ -330,34 +417,28 @@ def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
             ]
             if action_rows:
                 cur.execute(
-                    """
+                    f"""
                     INSERT INTO corporate_actions (
                         company_id, fiscal_year_id, action_type, sequence_no,
                         bonus_percent, cash_percent, cash_is_per_share, right_percent,
                         status, source_kind, announcement_date, announcement_time,
                         book_close_date, last_trading_day, headline, dedup_key,
                         first_fetched_at
-                    ) VALUES """ + _bulk_placeholders(len(action_rows), 17) + """
+                    ) VALUES """ + _bulk_placeholders(len(action_rows), 17) + f"""
                     ON CONFLICT (company_id, dedup_key) DO UPDATE SET
                         fiscal_year_id = COALESCE(EXCLUDED.fiscal_year_id, corporate_actions.fiscal_year_id),
                         sequence_no = EXCLUDED.sequence_no,
-                        bonus_percent = EXCLUDED.bonus_percent,
-                        cash_percent = EXCLUDED.cash_percent,
-                        cash_is_per_share = EXCLUDED.cash_is_per_share,
-                        right_percent = EXCLUDED.right_percent,
-                        status = CASE
-                            WHEN CASE corporate_actions.status
-                                WHEN 'approved' THEN 3
-                                WHEN 'agm_notice' THEN 2
-                                ELSE 1
-                            END <= CASE EXCLUDED.status
-                                WHEN 'approved' THEN 3
-                                WHEN 'agm_notice' THEN 2
-                                ELSE 1
-                            END THEN EXCLUDED.status
-                            ELSE corporate_actions.status
+                        bonus_percent = {_preserve_rank_column("bonus_percent")},
+                        cash_percent = {_preserve_rank_column("cash_percent")},
+                        cash_is_per_share = CASE
+                            WHEN (CASE corporate_actions.status WHEN 'approved' THEN 3 WHEN 'agm_notice' THEN 2 ELSE 1 END)
+                                 > (CASE EXCLUDED.status WHEN 'approved' THEN 3 WHEN 'agm_notice' THEN 2 ELSE 1 END)
+                            THEN corporate_actions.cash_is_per_share
+                            ELSE corporate_actions.cash_is_per_share OR EXCLUDED.cash_is_per_share
                         END,
-                        source_kind = EXCLUDED.source_kind,
+                        right_percent = {_preserve_rank_column("right_percent")},
+                        status = {_preserve_rank_column("status", allow_ca_overwrite=True)},
+                        source_kind = {_preserve_rank_column("source_kind", allow_ca_overwrite=True)},
                         announcement_date = COALESCE(EXCLUDED.announcement_date, corporate_actions.announcement_date),
                         announcement_time = COALESCE(EXCLUDED.announcement_time, corporate_actions.announcement_time),
                         book_close_date = COALESCE(EXCLUDED.book_close_date, corporate_actions.book_close_date),
@@ -368,22 +449,42 @@ def save_dividend_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
                     [value for row in action_rows for value in row],
                 )
 
-            cur.execute(
-                """
-                UPDATE sync_state
-                SET batch_cursor = %s,
-                    total_companies = %s,
-                    last_full_success_at = %s,
-                    updated_at = now()
-                WHERE id = 1
-                """,
-                (batch_cursor, total_companies, last_updated),
-            )
+            if update_cursor:
+                cur.execute(
+                    """
+                    INSERT INTO sync_state (
+                        id, batch_cursor, total_companies, last_full_success_at, updated_at
+                    ) VALUES (1, %s, %s, %s, now())
+                    ON CONFLICT (id) DO UPDATE
+                        SET batch_cursor = EXCLUDED.batch_cursor,
+                            total_companies = EXCLUDED.total_companies,
+                            last_full_success_at = EXCLUDED.last_full_success_at,
+                            updated_at = now()
+                    RETURNING batch_cursor, total_companies, last_full_success_at
+                    """,
+                    (batch_cursor, total_companies, last_updated),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO sync_state (id, last_full_success_at, updated_at)
+                    VALUES (1, %s, now())
+                    ON CONFLICT (id) DO UPDATE
+                        SET last_full_success_at = EXCLUDED.last_full_success_at,
+                            updated_at = now()
+                    RETURNING batch_cursor, total_companies, last_full_success_at
+                    """,
+                    (last_updated,),
+                )
+            sync_row = cur.fetchone()
+
+    saved_cursor = sync_row["batch_cursor"] if sync_row else batch_cursor
+    saved_total = sync_row["total_companies"] if sync_row else total_companies
 
     return {
         "last_updated": last_updated.isoformat(),
-        "batch_cursor": batch_cursor,
-        "total_companies": total_companies,
+        "batch_cursor": saved_cursor,
+        "total_companies": saved_total,
         "items_saved": len(prepared_actions),
         "source": "neon",
     }
@@ -415,7 +516,15 @@ def load_dividend_snapshot(limit: int = 600) -> dict[str, Any] | None:
             (limit,),
         ).fetchall()
 
-    if not rows:
+    has_sync_progress = bool(
+        state
+        and (
+            state["last_full_success_at"] is not None
+            or (state["batch_cursor"] or 0) > 0
+            or (state["total_companies"] or 0) > 0
+        )
+    )
+    if not rows and not has_sync_progress:
         return None
 
     items = []
@@ -473,6 +582,7 @@ def get_reload_cooldown_remaining(cooldown_seconds: int) -> int:
 def reserve_reload_slot(cooldown_seconds: int) -> int:
     """Atomically reserve the shared reload cooldown; return seconds left if busy."""
     with _connect() as conn:
+        conn.execute("INSERT INTO sync_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
         reserved = conn.execute(
             """
             UPDATE sync_state
@@ -504,13 +614,6 @@ def reserve_reload_slot(cooldown_seconds: int) -> int:
     return max(0, int(row["remaining"] or 0)) if row else 0
 
 
-def seed_bundled_snapshot() -> int:
-    """Import the checked-in historical announcement snapshot idempotently."""
-    snapshot = json.loads(BUNDLED_DATA_PATH.read_text(encoding="utf-8"))
-    saved = save_dividend_snapshot(snapshot)
-    return int(saved["items_saved"])
-
-
 def _normalize_fiscal_year(value: str) -> str | None:
     parts = value.strip().replace("/", "-").replace("_", "-").split("-")
     parts = [part.strip() for part in parts if part.strip()]
@@ -525,7 +628,7 @@ def _normalize_fiscal_year(value: str) -> str | None:
     return f"{parts[0]}-{parts[1]}"[:9]
 
 
-def _load_local_env_defaults() -> None:
+def load_local_env_defaults() -> None:
     """Load local .env.local / .env values into os.environ when not already exported."""
     root_dir = API_DIR.parent
     for filename in (".env.local", ".env"):
@@ -540,25 +643,102 @@ def _load_local_env_defaults() -> None:
             key = key.strip()
             if key.startswith("export "):
                 key = key[len("export ") :].strip()
-            val = val.strip().strip("'\"")
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            elif " #" in val:
+                val = val.split(" #", 1)[0].rstrip()
             if key and key not in os.environ and val:
                 os.environ[key] = val
 
 
+def sync_database(
+    batch_size: int = 50,
+    max_batches: int | None = None,
+    *,
+    migrate: bool = False,
+) -> dict[str, Any]:
+    """Backfill Neon with live NEPSE disclosures and active equity records."""
+    if migrate:
+        migrate_database()
+    if not database_configured():
+        raise RuntimeError("DATABASE_URL is not configured.")
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1.")
+
+    from api.dividends import DividendService, DividendStore
+
+    async def _run_sync() -> dict[str, Any]:
+        service = DividendService(store=DividendStore(cache_ttl_seconds=0))
+        first = await service.run_scheduled_update(batch_size=batch_size)
+        total_companies = int(first.get("total_companies", 0))
+        planned = (
+            max_batches
+            if max_batches is not None
+            else max(1, (total_companies + batch_size - 1) // batch_size)
+        )
+        batches_run = 1
+        last = first
+        total_errors = int(first.get("errors", 0))
+
+        for _ in range(1, max(1, planned)):
+            last = await service.run_scheduled_update(batch_size=batch_size)
+            batches_run += 1
+            total_errors += int(last.get("errors", 0))
+
+        return {
+            "batches_run": batches_run,
+            "total_items": last["total_items"],
+            "total_companies": last["total_companies"],
+            "next_cursor": last["next_cursor"],
+            "last_updated": last["last_updated"],
+            "errors": total_errors,
+        }
+
+    return asyncio.run(_run_sync())
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Initialize the NEPSE Toolkit Neon database.")
-    parser.add_argument("command", choices=("migrate",), help="Apply the database schema")
+    parser = argparse.ArgumentParser(description="Initialize or sync the NEPSE Toolkit Neon database.")
     parser.add_argument(
-        "--seed",
+        "command",
+        choices=("migrate", "sync"),
+        help="Apply the database schema or backfill NEPSE announcements into Neon",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=50,
+        help="Number of companies per batch when running sync (default: 50)",
+    )
+    parser.add_argument(
+        "--batches",
+        type=int,
+        default=None,
+        help="Optional maximum number of batches for sync (default: one full pass)",
+    )
+    parser.add_argument(
+        "--migrate",
         action="store_true",
-        help="Import api/data/dividends.json after applying the schema",
+        help="Apply schema migrations before running sync",
     )
     args = parser.parse_args()
-    _load_local_env_defaults()
-    migrate_database()
-    print("Database schema is ready (version 1).")
-    if args.seed:
-        print(f"Imported {seed_bundled_snapshot()} action rows from the bundled snapshot.")
+    load_local_env_defaults()
+
+    if args.command == "migrate":
+        migrate_database()
+        print("Database schema is ready (version 1).")
+        return
+
+    summary = sync_database(
+        batch_size=args.batch_size,
+        max_batches=args.batches,
+        migrate=args.migrate,
+    )
+    print(
+        f"Synced {summary['total_items']} announcement rows across {summary['batches_run']} batch(es) "
+        f"({summary['total_companies']} active companies, next cursor {summary['next_cursor']})."
+    )
 
 
 if __name__ == "__main__":
