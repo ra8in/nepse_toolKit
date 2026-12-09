@@ -78,6 +78,14 @@ class _FakeCursor:
         elif normalized.startswith("DELETE FROM corporate_actions AS ca"):
             self.state["cleanup_params"].append(params)
             self._rows = []
+        elif normalized.startswith("UPDATE companies AS c"):
+            row_groups = re.findall(r"\((?:%s(?:,\s*%s)*)\)", normalized)
+            assert row_groups, "Expected bulk profile VALUES tuples"
+            for group in row_groups:
+                assert group.count("%s") == 8
+            assert len(params) == 8 * len(row_groups)
+            self.state.setdefault("profile_updates", []).append((sql, params))
+            self._rows = []
         elif normalized.startswith("SELECT GREATEST"):
             self._rows = [{"remaining": self.state.get("remaining_cooldown", 0)}]
         else:
@@ -160,6 +168,7 @@ def test_migrate_database_runs_schema_with_direct_connection(monkeypatch):
     db.migrate_database()
 
     assert state["connect_kwargs"] == [{"prefer_direct": True}]
+    assert any("CREATE TABLE IF NOT EXISTS companies" in sql and "DEFAULT 100" not in sql for sql, _ in state["queries"])
     assert any("CREATE TABLE IF NOT EXISTS corporate_actions" in sql for sql, _ in state["queries"])
     assert any("INSERT INTO schema_migrations" in sql for sql, _ in state["queries"])
 
@@ -239,6 +248,7 @@ def test_load_dividend_snapshot_formats_rows(monkeypatch):
         {
             "symbol": "GVL",
             "company_name": "Green Ventures Limited",
+            "face_value": Decimal("100.00"),
             "fiscal_year": "2082-2083",
             "bonus_percent": Decimal("20.0000"),
             "cash_percent": Decimal("1.0526"),
@@ -252,16 +262,36 @@ def test_load_dividend_snapshot_formats_rows(monkeypatch):
             "status": "agm_notice",
             "source_kind": "disclosure",
             "headline": "GVL AGM Notice 82-83 [GVL]",
-        }
+        },
+        {
+            "symbol": "SHL",
+            "company_name": "Soaltee Hotel Limited",
+            "face_value": Decimal("10.00"),
+            "fiscal_year": "2082-2083",
+            "bonus_percent": Decimal("10.0000"),
+            "cash_percent": Decimal("26.8400"),
+            "cash_is_per_share": False,
+            "right_percent": None,
+            "book_close_date": None,
+            "last_trading_day": None,
+            "announcement_date": dt.date(2026, 12, 7),
+            "announcement_time": None,
+            "ltp": Decimal("510.00"),
+            "status": "proposed",
+            "source_kind": "disclosure",
+            "headline": "SHL Dividend [SHL]",
+        },
     ]
     loaded = db.load_dividend_snapshot()
     assert loaded is not None
     assert loaded["source"] == "neon"
     assert loaded["batch_cursor"] == 25
     assert loaded["items"][0]["status_label"] == "AGM Notice"
+    assert loaded["items"][0]["face_value"] == 100.0
     assert loaded["items"][0]["bonus_percent"] == 20.0
     assert loaded["items"][0]["right_percent"] == 0.0
     assert loaded["items"][0]["ltp"] == 548.0
+    assert loaded["items"][1]["face_value"] == 10.0
 
 
 def test_save_snapshot_preserves_cursor_and_guards_status_and_duplicates(monkeypatch):
@@ -430,3 +460,79 @@ def test_sync_database_runs_full_pass_across_batches(monkeypatch):
     assert summary["batches_run"] == 3
     assert summary["total_items"] == 15
     assert summary["total_companies"] == 120
+
+
+def test_resolve_face_value_prefers_explicit_then_fallback():
+    # Direct faceValue wins even when paidUpCapital / listedShares is skewed (e.g. BNHC)
+    assert db.resolve_face_value(100.0, paid_up_capital=80_000_000, listed_shares=8_000_000) == Decimal("100.00")
+    assert db.resolve_face_value("10", paid_up_capital=1_175_152_540, listed_shares=117_515_254) == Decimal("10.00")
+    assert db.resolve_face_value(50, paid_up_capital=0, listed_shares=0) == Decimal("50.00")
+
+    # Missing/non-positive faceValue falls back to paid_up_capital / listed_shares
+    assert db.resolve_face_value(None, paid_up_capital=1_585_584_000, listed_shares=31_711_680) == Decimal("50.00")
+    assert db.resolve_face_value(0, paid_up_capital=367_143_488, listed_shares=3_671_435) == Decimal("100.00")
+
+    # Invalid / missing both returns None
+    assert db.resolve_face_value(None, paid_up_capital=None, listed_shares=1000) is None
+    assert db.resolve_face_value("NaN", paid_up_capital=1000, listed_shares=0) is None
+
+
+def test_save_snapshot_preserves_explicit_face_value_and_partial_profiles(monkeypatch):
+    state = _patch_fake_db(monkeypatch)
+    saved = db.save_dividend_snapshot(
+        {
+            "last_updated": "2026-12-09T06:00:00+00:00",
+            "batch_cursor": 10,
+            "total_companies": 281,
+            "items": [],
+            "company_profiles": [
+                {
+                    "symbol": "BNHC",
+                    "name": "Buddha Bhumi Nepal Hydropower Company Limited",
+                    "nepse_security_id": 8032,
+                    "nepse_company_id": 1645,
+                    "face_value": "100.00",
+                    "listed_shares": "8000000",
+                    "paid_up_capital": "80000000",
+                    "isin": "NPE392A00008",
+                    "listing_date": "2022-01-16",
+                },
+                {
+                    "symbol": "HATHY",
+                    "name": "Hathway Investment Nepal Limited",
+                    "nepse_security_id": 9213,
+                    "nepse_company_id": 2845,
+                    "face_value": None,
+                    "listed_shares": "31711680",
+                    "paid_up_capital": "1585584000",
+                    "isin": "NPE461A00001",
+                    "listing_date": "2023-10-10",
+                },
+                {
+                    "symbol": "SHL",
+                    "name": "Soaltee Hotel Limited",
+                    "nepse_security_id": 147,
+                    "nepse_company_id": 17,
+                    "face_value": "10.00",
+                    "listed_shares": None,
+                    "paid_up_capital": "0",
+                    "isin": "NPE168A00002",
+                    "listing_date": None,
+                },
+            ],
+        }
+    )
+
+    assert saved["company_profiles_saved"] == 3
+    assert set(state["company_ids"]) == {"BNHC", "HATHY", "SHL"}
+    update_sql, update_params = state["profile_updates"][0]
+    assert "COALESCE(p.face_value::NUMERIC, c.face_value)" in update_sql
+    # 8 cols per row: symbol(0), sec_id(1), comp_id(2), face_value(3), listed_shares(4), paid_up_capital(5), isin(6), listing_date(7)
+    assert update_params[0] == "BNHC"
+    assert update_params[3] == Decimal("100.00")
+    assert update_params[8] == "HATHY"
+    assert update_params[11] == Decimal("50.00")
+    assert update_params[16] == "SHL"
+    assert update_params[19] == Decimal("10.00")
+    assert update_params[20] is None
+    assert update_params[21] is None

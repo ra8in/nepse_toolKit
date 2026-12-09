@@ -195,6 +195,25 @@ function CashCell({ item, kind }) {
   return kind === "cash" ? formatCashDisplay(item) : formatTotalDividend(item);
 }
 
+function resolveFaceValue(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 100;
+}
+
+function formatFaceValueLabel(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  return Number.isInteger(num) ? `Rs ${num}` : `Rs ${num.toFixed(2)}`;
+}
+
+function resolveDividendCashPercent(item, faceValue) {
+  const cash = Number(item?.cash_percent) || 0;
+  if (item?.cash_is_per_share && cash > 0) {
+    return Number(((cash * 100) / resolveFaceValue(faceValue)).toFixed(4));
+  }
+  return cash;
+}
+
 function RowMenu({ menuState, onClose }) {
   const menuRef = useRef(null);
   const [coords, setCoords] = useState({ left: 0, top: 0, ready: false });
@@ -243,7 +262,8 @@ function RowMenu({ menuState, onClose }) {
 
   const { item } = menuState;
   const bonus = Number(item.bonus_percent) || 0;
-  const cash = Number(item.cash_percent) || 0;
+  const faceValue = resolveFaceValue(item.face_value);
+  const cash = resolveDividendCashPercent(item, faceValue);
   const right = Number(item.right_percent) || 0;
   const ltp = Number(item.ltp) || 0;
   const fyShort = formatFyShort(item.fiscal_year);
@@ -265,7 +285,7 @@ function RowMenu({ menuState, onClose }) {
         <Link
           className="row-menu-item primary"
           role="menuitem"
-          to={`/calculator/dividend?bonus=${encodeURIComponent(bonus)}&cash=${encodeURIComponent(cash)}&ltp=${encodeURIComponent(ltp)}`}
+          to={`/calculator/dividend?bonus=${encodeURIComponent(bonus)}&cash=${encodeURIComponent(cash)}&ltp=${encodeURIComponent(ltp)}&face_value=${encodeURIComponent(faceValue)}`}
           onClick={onClose}
         >
           <span>Calculate Dividend</span>
@@ -275,7 +295,7 @@ function RowMenu({ menuState, onClose }) {
         <Link
           className="row-menu-item"
           role="menuitem"
-          to={`/calculator/adjustment?type=bonus&percent=${encodeURIComponent(bonus)}&ltp=${encodeURIComponent(ltp)}`}
+          to={`/calculator/adjustment?type=bonus&percent=${encodeURIComponent(bonus)}&ltp=${encodeURIComponent(ltp)}&paid_up=${encodeURIComponent(faceValue)}`}
           onClick={onClose}
         >
           <span>Adjust Bonus Price</span>
@@ -286,7 +306,7 @@ function RowMenu({ menuState, onClose }) {
         <Link
           className={`row-menu-item${bonus <= 0 && cash <= 0 ? " primary" : ""}`}
           role="menuitem"
-          to={`/calculator/adjustment?type=right&percent=${encodeURIComponent(right)}&ltp=${encodeURIComponent(ltp)}`}
+          to={`/calculator/adjustment?type=right&percent=${encodeURIComponent(right)}&ltp=${encodeURIComponent(ltp)}&paid_up=${encodeURIComponent(faceValue)}`}
           onClick={onClose}
         >
           <span>Adjust Right Price</span>
@@ -330,6 +350,10 @@ export function CompanyPage({ symbol }) {
     () => [...records].sort((left, right) => eventTime(right) - eventTime(left))[0],
     [records]
   );
+  const companyFaceValue = useMemo(
+    () => records.map((item) => Number(item.face_value)).find((v) => Number.isFinite(v) && v > 0) || null,
+    [records]
+  );
   const name = records.find((item) => item.company_name)?.company_name || normalizedSymbol;
 
   useEffect(() => {
@@ -370,6 +394,9 @@ export function CompanyPage({ symbol }) {
                 <div className="company-badge-row">
                   <span className="company-ticker-badge">{normalizedSymbol}</span>
                   <span className="home-eyebrow">Company profile</span>
+                  {companyFaceValue && (
+                    <span className="fy-pill">Face {formatFaceValueLabel(companyFaceValue)}</span>
+                  )}
                   {latest?.status && (
                     <span className={`status-tag ${statusTagClass(latest.status)}`}>
                       {latest.status_label || latest.status}

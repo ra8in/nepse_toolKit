@@ -13,10 +13,12 @@ import aiohttp
 from nepalify import bs_to_ad
 from nepse_data_api import Nepse
 from api.db import (
+    _positive_decimal,
     database_configured,
     get_reload_cooldown_remaining,
     load_dividend_snapshot,
     reserve_reload_slot,
+    resolve_face_value,
     save_dividend_snapshot,
 )
 
@@ -713,6 +715,9 @@ def _merge_one(
         if item.get("ltp") and float(item["ltp"]) > 0:
             combined["ltp"] = item["ltp"]
 
+        if item.get("face_value") and _to_float(item.get("face_value")) > 0:
+            combined["face_value"] = round(float(item["face_value"]), 2)
+
         if item.get("headline") and not combined.get("headline"):
             combined["headline"] = item["headline"]
 
@@ -836,6 +841,7 @@ class DividendStore:
             "batch_cursor": int(snapshot.get("batch_cursor", 0)),
             "total_companies": int(snapshot.get("total_companies", 0)),
             "items": clean_items,
+            "company_profiles": snapshot.get("company_profiles", []),
         }
 
     async def save(
@@ -859,6 +865,7 @@ class DividendStore:
                 "last_updated": saved["last_updated"],
                 "batch_cursor": saved["batch_cursor"],
                 "total_companies": saved["total_companies"],
+                "company_profiles_saved": saved.get("company_profiles_saved", 0),
                 "source": "neon",
             }
         )
@@ -872,9 +879,12 @@ class NepseDividendFetcher:
 
     def _init_session_metadata(
         self,
-    ) -> tuple[dict[str, str], dict[str, str], dict[str, int], list[str], dict[str, float]]:
+    ) -> tuple[
+        dict[str, str], dict[str, str], dict[str, int], list[str], dict[str, float], int
+    ]:
         nepse = Nepse()
         headers = nepse._get_auth_headers()
+        stock_payload_id = nepse._get_stock_payload_id()
         comp_list = nepse.get_company_list()
         sec_list = nepse.get_security_list()
 
@@ -919,7 +929,7 @@ class NepseDividendFetcher:
                 if s.get("activeStatus") == "A"
             }
         )
-        return headers, company_map, sec_id_map, active_eq, ltp_map
+        return headers, company_map, sec_id_map, active_eq, ltp_map, stock_payload_id
 
     async def _get_json(self, session: aiohttp.ClientSession, url: str) -> Any:
         for attempt in range(3):
@@ -936,6 +946,86 @@ class NepseDividendFetcher:
                     raise
                 await asyncio.sleep(0.4 * (attempt + 1))
         return []
+
+    async def _post_json(
+        self, session: aiohttp.ClientSession, url: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """POST to a NEPSE JSON endpoint, retrying transient server responses."""
+        for attempt in range(3):
+            try:
+                async with session.post(
+                    url,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=12),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        return data if isinstance(data, dict) else {}
+                    if resp.status in (429, 502, 503, 504) and attempt < 2:
+                        await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
+                    return {}
+            except Exception:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.4 * (attempt + 1))
+        return {}
+
+    async def _fetch_company_profile(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        security_id: int,
+        payload_id: int,
+        company_name: str,
+    ) -> dict[str, Any] | None:
+        """Build a company profile using NEPSE security.faceValue first, then capital/shares."""
+        details = await self._post_json(
+            session,
+            f"{Nepse.BASE_URL}/api/nots/security/{security_id}",
+            {"id": payload_id},
+        )
+        if not details:
+            return None
+        security = details.get("security")
+        if not isinstance(security, dict):
+            security = {}
+        company = security.get("companyId")
+        if not isinstance(company, dict):
+            company = {}
+
+        listed_shares = _positive_decimal(details.get("stockListedShares"))
+        paid_up_capital = _positive_decimal(details.get("paidUpCapital"))
+        face_value = resolve_face_value(
+            security.get("faceValue"),
+            paid_up_capital=paid_up_capital,
+            listed_shares=listed_shares,
+        )
+        nepse_company_id = company.get("id")
+        isin = str(security.get("isin") or "").strip() or None
+        listing_date = str(security.get("listingDate") or "").strip() or None
+
+        if (
+            face_value is None
+            and listed_shares is None
+            and paid_up_capital is None
+            and nepse_company_id is None
+            and isin is None
+            and listing_date is None
+        ):
+            return None
+
+        return {
+            "symbol": symbol.strip().upper(),
+            "name": str(company.get("companyName") or company_name or symbol).strip(),
+            "nepse_security_id": security_id,
+            "nepse_company_id": nepse_company_id,
+            "face_value": str(face_value) if face_value is not None else None,
+            "listed_shares": str(listed_shares) if listed_shares is not None else None,
+            "paid_up_capital": str(paid_up_capital) if paid_up_capital is not None else None,
+            "isin": isin,
+            "listing_date": listing_date,
+        }
 
     async def _fetch_company_records(
         self,
@@ -988,11 +1078,17 @@ class NepseDividendFetcher:
         dict[str, str],
         dict[str, float],
         list[dict[str, Any]],
+        int,
     ]:
         """Fetch the 1-call NEPSE company disclosure feed plus today's LTPs (~0.5s)."""
-        headers, company_map, sec_id_map, active_eq, ltp_map = await asyncio.to_thread(
-            self._init_session_metadata
-        )
+        (
+            headers,
+            company_map,
+            sec_id_map,
+            active_eq,
+            ltp_map,
+            stock_payload_id,
+        ) = await asyncio.to_thread(self._init_session_metadata)
         connector = aiohttp.TCPConnector(ssl=False, limit=8)
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
             disc = await self._get_json(
@@ -1010,36 +1106,95 @@ class NepseDividendFetcher:
             if items and raw_disclosures:
                 resolve_book_close_from_news(items, raw_disclosures)
 
-        return items, company_map, sec_id_map, active_eq, headers, ltp_map, raw_disclosures
+        return (
+            items,
+            company_map,
+            sec_id_map,
+            active_eq,
+            headers,
+            ltp_map,
+            raw_disclosures,
+            stock_payload_id,
+        )
+
+    async def _fetch_records_and_profile(
+        self,
+        session: aiohttp.ClientSession,
+        symbol: str,
+        sec_id: int,
+        payload_id: int,
+        company_name: str,
+        ltp_map: dict[str, float] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, int]:
+        """Fetch announcements and security profile concurrently while isolating per-call failures."""
+        records_res, profile_res = await asyncio.gather(
+            self._fetch_company_records(session, symbol, sec_id, company_name, ltp_map),
+            self._fetch_company_profile(session, symbol, sec_id, payload_id, company_name),
+            return_exceptions=True,
+        )
+        err_count = 0
+        if isinstance(records_res, Exception):
+            err_count += 1
+            items: list[dict[str, Any]] = []
+        else:
+            items = records_res
+        if isinstance(profile_res, Exception):
+            err_count += 1
+            profile: dict[str, Any] | None = None
+        else:
+            profile = profile_res
+        return items, profile, err_count
 
     async def fetch_symbol(self, symbol: str) -> tuple[list[dict[str, Any]], dict[str, float]]:
         """Fetch live dividend, AGM, company_news, and corporate action records for one company."""
+        items, ltp_map, _ = await self.fetch_symbol_with_profile(symbol)
+        return items, ltp_map
+
+    async def fetch_symbol_with_profile(
+        self, symbol: str
+    ) -> tuple[list[dict[str, Any]], dict[str, float], dict[str, Any] | None]:
+        """Fetch live records and security profile for one company in a single NEPSE session."""
         sym = symbol.strip().upper()
-        headers, company_map, sec_id_map, _, ltp_map = await asyncio.to_thread(
+        headers, company_map, sec_id_map, _, ltp_map, stock_payload_id = await asyncio.to_thread(
             self._init_session_metadata
         )
         sec_id = sec_id_map.get(sym)
         if not sec_id:
             raise ValueError(f"Symbol '{sym}' was not found in NEPSE security list.")
 
-        connector = aiohttp.TCPConnector(ssl=False, limit=4)
+        connector = aiohttp.TCPConnector(ssl=False, limit=5)
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
-            items = await self._fetch_company_records(
-                session, sym, sec_id, company_map.get(sym, sym), ltp_map
+            items, profile, err_count = await self._fetch_records_and_profile(
+                session,
+                sym,
+                sec_id,
+                stock_payload_id,
+                company_map.get(sym, sym),
+                ltp_map,
             )
-        return items, ltp_map
+            if err_count and not items and profile is None:
+                raise RuntimeError(f"Failed to fetch NEPSE records for {sym}.")
+        return items, ltp_map, profile
 
     async def fetch_batch(
         self, cursor: int = 0, batch_size: int = DEFAULT_BATCH_SIZE
     ) -> dict[str, Any]:
         """Fetch latest disclosures plus a rotating batch of active alpha-only Equity companies."""
-        disc_items, company_map, sec_id_map, active_eq, headers, ltp_map, raw_disclosures = (
-            await self.fetch_disclosures()
-        )
+        (
+            disc_items,
+            company_map,
+            sec_id_map,
+            active_eq,
+            headers,
+            ltp_map,
+            raw_disclosures,
+            stock_payload_id,
+        ) = await self.fetch_disclosures()
         total = len(active_eq)
         if total == 0:
             return {
                 "items": disc_items,
+                "company_profiles": [],
                 "ltp_map": ltp_map,
                 "next_cursor": 0,
                 "total_companies": 0,
@@ -1057,35 +1212,62 @@ class NepseDividendFetcher:
         connector = aiohttp.TCPConnector(ssl=False, limit=8)
         sem = asyncio.Semaphore(5)
         batch_items: list[dict[str, Any]] = list(disc_items)
+        company_profiles: list[dict[str, Any]] = []
         errors = 0
 
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
-            async def run_one(sym: str) -> list[dict[str, Any]]:
+            async def run_one(
+                sym: str,
+            ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
                 nonlocal errors
                 sec_id = sec_id_map.get(sym)
                 if not sec_id:
-                    return []
+                    return [], None
                 async with sem:
-                    try:
-                        return await self._fetch_company_records(
-                            session, sym, sec_id, company_map.get(sym, sym), ltp_map
-                        )
-                    except Exception:
-                        errors += 1
-                        return []
+                    items, profile, err_count = await self._fetch_records_and_profile(
+                        session,
+                        sym,
+                        sec_id,
+                        stock_payload_id,
+                        company_map.get(sym, sym),
+                        ltp_map,
+                    )
+                    errors += err_count
+                    return items, profile
 
             results = await asyncio.gather(*(run_one(s) for s in batch_syms))
-            for r in results:
-                batch_items.extend(r)
+            for items, profile in results:
+                batch_items.extend(items)
+                if profile:
+                    company_profiles.append(profile)
 
         return {
             "items": batch_items,
+            "company_profiles": company_profiles,
             "raw_disclosures": raw_disclosures,
             "ltp_map": ltp_map,
             "next_cursor": next_cursor,
             "total_companies": total,
             "errors": errors,
         }
+
+
+def _attach_profile_face_values(
+    items: list[dict[str, Any]], company_profiles: list[dict[str, Any]]
+) -> None:
+    """Attach freshly fetched face_value onto matching announcement rows in memory."""
+    face_value_by_symbol: dict[str, float] = {}
+    for profile in company_profiles:
+        sym = str(profile.get("symbol") or "").strip().upper()
+        fv = _positive_decimal(profile.get("face_value"))
+        if sym and fv is not None:
+            face_value_by_symbol[sym] = round(float(fv), 2)
+    if not face_value_by_symbol:
+        return
+    for item in items:
+        fv = face_value_by_symbol.get(str(item.get("symbol") or "").strip().upper())
+        if fv and fv > 0:
+            item["face_value"] = fv
 
 
 class ReloadCooldownError(Exception):
@@ -1162,8 +1344,15 @@ class DividendService:
 
         ltp_map: dict[str, float] | None = None
         raw_disclosures: list[dict[str, Any]] = []
+        company_profiles: list[dict[str, Any]] = []
         if clean_symbol:
-            fresh, ltp_map = await self.fetcher.fetch_symbol(clean_symbol)
+            with_profile = getattr(self.fetcher, "fetch_symbol_with_profile", None)
+            if callable(with_profile):
+                fresh, ltp_map, profile = await with_profile(clean_symbol)
+                if profile:
+                    company_profiles.append(profile)
+            else:
+                fresh, ltp_map = await self.fetcher.fetch_symbol(clean_symbol)
         else:
             disc_res = await self.fetcher.fetch_disclosures()
             fresh = disc_res[0]
@@ -1178,16 +1367,19 @@ class DividendService:
         if raw_disclosures:
             resolve_book_close_from_news(merged, raw_disclosures)
 
+        _attach_profile_face_values(merged, company_profiles)
+
         last_updated = saved.get("last_updated")
         source = saved.get("source", "neon")
         total_companies = saved.get("total_companies", 0)
         was_saved = False
-        if fresh:
+        if fresh or company_profiles:
             snapshot_payload = {
                 "last_updated": utc_now_iso(),
                 "batch_cursor": saved.get("batch_cursor", 0),
                 "total_companies": total_companies,
                 "items": merged,
+                "company_profiles": company_profiles,
             }
             updated = await self.store.save(snapshot_payload, update_cursor=False)
             last_updated = updated["last_updated"]
@@ -1228,12 +1420,15 @@ class DividendService:
         raw_disclosures = batch_result.get("raw_disclosures") or []
         if raw_disclosures:
             resolve_book_close_from_news(merged, raw_disclosures)
+        company_profiles = batch_result.get("company_profiles", [])
+        _attach_profile_face_values(merged, company_profiles)
         updated = await self.store.save(
             {
                 "last_updated": utc_now_iso(),
                 "batch_cursor": batch_result.get("next_cursor", 0),
                 "total_companies": total_companies,
                 "items": merged,
+                "company_profiles": company_profiles,
             },
             update_cursor=True,
         )
@@ -1245,5 +1440,6 @@ class DividendService:
             "next_cursor": updated["batch_cursor"],
             "total_companies": total_companies,
             "errors": batch_result.get("errors", 0),
+            "company_profiles_saved": updated.get("company_profiles_saved", 0),
             "source": updated["source"],
         }

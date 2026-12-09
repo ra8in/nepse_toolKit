@@ -239,6 +239,26 @@ def test_dividend_standard_and_tax_shortfall():
     assert sdata["net_cash_receivable"] == 0.0
     assert sdata["payable_by_user"] == 7.5
 
+    # Non-100 face values (e.g. SHL Rs 10, HATHY Rs 50)
+    shl = client.post(
+        "/api/dividend",
+        json={"qty": 100, "bonus_percent": 10, "cash_percent": 20, "face_value": 10},
+    )
+    assert shl.status_code == 200
+    shl_data = shl.json()
+    assert shl_data["face_value"] == 10.0
+    assert shl_data["gross_cash"] == 200.0
+    assert shl_data["tax_on_cash"] == 10.0
+    assert shl_data["tax_on_bonus"] == 5.0
+    assert shl_data["net_cash_receivable"] == 185.0
+
+    hathy_right = client.post(
+        "/api/adjustment",
+        json={"type": "right", "ltp": 600, "percent": 50, "paid_up": 50},
+    )
+    assert hathy_right.status_code == 200
+    assert hathy_right.json()["adjusted_price"] == 416.67
+
 
 def test_averaging_buy_and_par_lots():
     res = client.post(

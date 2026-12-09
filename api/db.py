@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import os
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,35 @@ def _number(value: Any) -> Decimal | None:
         return None
 
 
+def _positive_decimal(value: Any) -> Decimal | None:
+    dec = _number(value)
+    if dec is None or not dec.is_finite() or dec <= 0:
+        return None
+    return dec
+
+
+def resolve_face_value(
+    face_value: Any = None,
+    paid_up_capital: Any = None,
+    listed_shares: Any = None,
+) -> Decimal | None:
+    """Return company face value, preferring explicit faceValue then paidUpCapital/listedShares."""
+    direct = _positive_decimal(face_value)
+    if direct is not None:
+        rounded = direct.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if rounded > 0:
+            return rounded
+
+    shares = _positive_decimal(listed_shares)
+    capital = _positive_decimal(paid_up_capital)
+    if shares is not None and capital is not None:
+        computed = (capital / shares).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if computed > 0:
+            return computed
+
+    return None
+
+
 def _float_or_none(value: Any) -> float | None:
     if value is None:
         return None
@@ -185,6 +214,7 @@ def save_dividend_snapshot(
     batch_cursor = int(snapshot.get("batch_cursor", 0))
     total_companies = int(snapshot.get("total_companies", 0))
     company_names: dict[str, str] = {}
+    company_profiles: dict[str, dict[str, Any]] = {}
     fiscal_years: dict[str, int] = {}
     prices: dict[str, Decimal] = {}
     prepared_actions_by_key: dict[tuple[str, str], tuple[Any, ...]] = {}
@@ -307,6 +337,46 @@ def save_dividend_snapshot(
                     dedup_key,
                 )
 
+    for raw_profile in snapshot.get("company_profiles") or []:
+        if not isinstance(raw_profile, dict):
+            continue
+        symbol = str(raw_profile.get("symbol") or "").strip().upper()
+        if not symbol:
+            continue
+        listed_shares = _positive_decimal(raw_profile.get("listed_shares"))
+        paid_up_capital = _positive_decimal(raw_profile.get("paid_up_capital"))
+        face_value = resolve_face_value(
+            raw_profile.get("face_value"),
+            paid_up_capital=paid_up_capital,
+            listed_shares=listed_shares,
+        )
+        nepse_security_id = raw_profile.get("nepse_security_id")
+        nepse_company_id = raw_profile.get("nepse_company_id")
+        isin = str(raw_profile.get("isin") or "").strip() or None
+        listing_date = _parse_date(raw_profile.get("listing_date"))
+        if (
+            face_value is None
+            and listed_shares is None
+            and paid_up_capital is None
+            and nepse_security_id is None
+            and nepse_company_id is None
+            and isin is None
+            and listing_date is None
+        ):
+            continue
+        company_profiles[symbol] = {
+            "nepse_security_id": nepse_security_id,
+            "nepse_company_id": nepse_company_id,
+            "face_value": face_value,
+            "listed_shares": listed_shares,
+            "paid_up_capital": paid_up_capital,
+            "isin": isin,
+            "listing_date": listing_date,
+        }
+        official_name = str(raw_profile.get("name") or symbol).strip()
+        if symbol not in company_names or company_names[symbol] == symbol:
+            company_names[symbol] = official_name or symbol
+
     prepared_actions = list(prepared_actions_by_key.values())
 
     with _connect() as conn:
@@ -316,8 +386,8 @@ def save_dividend_snapshot(
             if company_rows:
                 cur.execute(
                     """
-                    INSERT INTO companies (symbol, name)
-                    VALUES """ + _bulk_placeholders(len(company_rows), 2) + """
+                    INSERT INTO companies (symbol, name, face_value)
+                    VALUES """ + ", ".join(["(%s, %s, NULL)"] * len(company_rows)) + """
                     ON CONFLICT (symbol) DO UPDATE
                         SET name = CASE
                             WHEN EXCLUDED.name <> EXCLUDED.symbol
@@ -331,6 +401,43 @@ def save_dividend_snapshot(
                     [value for row in company_rows for value in row],
                 )
                 company_ids = {row["symbol"]: row["id"] for row in cur.fetchall()}
+
+            profile_rows = [
+                (
+                    symbol,
+                    profile["nepse_security_id"],
+                    profile["nepse_company_id"],
+                    profile["face_value"],
+                    profile["listed_shares"],
+                    profile["paid_up_capital"],
+                    profile["isin"],
+                    profile["listing_date"],
+                )
+                for symbol, profile in company_profiles.items()
+            ]
+            if profile_rows:
+                cur.execute(
+                    """
+                    UPDATE companies AS c
+                    SET nepse_security_id = COALESCE(p.nepse_security_id::BIGINT, c.nepse_security_id),
+                        nepse_company_id = COALESCE(p.nepse_company_id::BIGINT, c.nepse_company_id),
+                        face_value = COALESCE(p.face_value::NUMERIC, c.face_value),
+                        listed_shares = COALESCE(p.listed_shares::NUMERIC, c.listed_shares),
+                        paid_up_capital = COALESCE(p.paid_up_capital::NUMERIC, c.paid_up_capital),
+                        isin = COALESCE(p.isin::TEXT, c.isin),
+                        listing_date = COALESCE(p.listing_date::DATE, c.listing_date),
+                        profile_updated_at = now(),
+                        updated_at = now()
+                    FROM (VALUES """
+                    + _bulk_placeholders(len(profile_rows), 8)
+                    + """) AS p(
+                        symbol, nepse_security_id, nepse_company_id, face_value,
+                        listed_shares, paid_up_capital, isin, listing_date
+                    )
+                    WHERE c.symbol = p.symbol
+                    """,
+                    [value for row in profile_rows for value in row],
+                )
 
             fy_rows = list(fiscal_years.items())
             fiscal_year_ids: dict[str, int] = {}
@@ -496,6 +603,7 @@ def save_dividend_snapshot(
         "batch_cursor": saved_cursor,
         "total_companies": saved_total,
         "items_saved": len(prepared_actions),
+        "company_profiles_saved": len(profile_rows),
         "source": "neon",
     }
 
@@ -508,7 +616,7 @@ def load_dividend_snapshot(limit: int = 600) -> dict[str, Any] | None:
         ).fetchone()
         rows = conn.execute(
             """
-            SELECT c.symbol, c.name AS company_name, fy.fy_bs AS fiscal_year,
+            SELECT c.symbol, c.name AS company_name, c.face_value, fy.fy_bs AS fiscal_year,
                    ca.bonus_percent, ca.cash_percent, ca.cash_is_per_share,
                    ca.right_percent, ca.book_close_date, ca.last_trading_day,
                    ca.announcement_date, ca.announcement_time, sp.ltp,
@@ -544,6 +652,7 @@ def load_dividend_snapshot(limit: int = 600) -> dict[str, Any] | None:
             {
                 "symbol": row["symbol"],
                 "company_name": row["company_name"],
+                "face_value": _float_or_none(row.get("face_value")),
                 "fiscal_year": row["fiscal_year"],
                 "bonus_percent": _float_or_none(row["bonus_percent"]) or 0.0,
                 "cash_percent": _float_or_none(row["cash_percent"]) or 0.0,
@@ -690,11 +799,13 @@ def sync_database(
         batches_run = 1
         last = first
         total_errors = int(first.get("errors", 0))
+        profiles_saved = int(first.get("company_profiles_saved", 0))
 
         for _ in range(1, max(1, planned)):
             last = await service.run_scheduled_update(batch_size=batch_size)
             batches_run += 1
             total_errors += int(last.get("errors", 0))
+            profiles_saved += int(last.get("company_profiles_saved", 0))
 
         return {
             "batches_run": batches_run,
@@ -703,6 +814,7 @@ def sync_database(
             "next_cursor": last["next_cursor"],
             "last_updated": last["last_updated"],
             "errors": total_errors,
+            "company_profiles_saved": profiles_saved,
         }
 
     return asyncio.run(_run_sync())
@@ -737,7 +849,7 @@ def main() -> None:
 
     if args.command == "migrate":
         migrate_database()
-        print("Database schema is ready (version 1).")
+        print(f"Database schema is ready (version {SCHEMA_VERSION}).")
         return
 
     summary = sync_database(
@@ -747,7 +859,8 @@ def main() -> None:
     )
     print(
         f"Synced {summary['total_items']} announcement rows across {summary['batches_run']} batch(es) "
-        f"({summary['total_companies']} active companies, next cursor {summary['next_cursor']})."
+        f"({summary['total_companies']} active companies, {summary['company_profiles_saved']} "
+        f"NEPSE company profiles updated, next cursor {summary['next_cursor']})."
     )
 
 

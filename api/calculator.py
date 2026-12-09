@@ -637,7 +637,7 @@ def get_rates_metadata() -> dict[str, Any]:
             "Broker commission applies to the whole trade amount at the matching slab rate (minimum Rs 10).",
             "SEBON fee (0.015%) and DP charge (Rs 25) apply on both buy and sell trades.",
             "Individual CGT is 5% for short-term (≤ 365 days) and 3.75% for long-term (> 365 days); institutional CGT is 10%.",
-            "Dividend tax (5%) applies to cash dividend and bonus shares at Rs 100 face value.",
+            "Dividend tax (5%) applies to cash dividend and bonus shares at the company's face value (typically Rs 100).",
             "Price adjustments for Bonus Share and Right Share are calculated separately.",
             "Results are estimates, not investment advice. Confirm rates with your broker or official SEBON/CDSC notices.",
         ],

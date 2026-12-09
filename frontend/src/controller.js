@@ -134,28 +134,59 @@ export function createToolkitController({ navigate }) {
     }
   }
 
-  function applyDividendPrefill({ bonus = 0, cash = 0, ltp = 0, bonusForAdj = bonus, rightForAdj = 0 } = {}) {
+  function resolveFaceValue(raw) {
+    const val = Number(raw);
+    return Number.isFinite(val) && val > 0 ? val : 100;
+  }
+
+  function resolveDividendCashPercent(item, faceValue) {
+    const cash = Number(item?.cash_percent) || 0;
+    if (item?.cash_is_per_share && cash > 0) {
+      return Number(((cash * 100) / resolveFaceValue(faceValue)).toFixed(4));
+    }
+    return cash;
+  }
+
+  function applyDividendPrefill({
+    bonus = 0,
+    cash = 0,
+    ltp = 0,
+    faceValue = 100,
+    bonusForAdj = bonus,
+    rightForAdj = 0,
+  } = {}) {
     const form = document.getElementById("form-dividend");
     if (!form) return;
+    const resolvedFace = resolveFaceValue(faceValue);
     form.querySelector('[name="bonus_percent"]').value = String(Number(bonus) || 0);
     form.querySelector('[name="cash_percent"]').value = String(Number(cash) || 0);
-    form.querySelector('[name="face_value"]').value = "100";
+    form.querySelector('[name="face_value"]').value = String(resolvedFace);
     clearErrors(form, document.getElementById("error-banner-dividend"));
 
     if (Number(bonusForAdj) > 0 || Number(rightForAdj) > 0) {
       const adjType = Number(bonusForAdj) > 0 ? "bonus" : "right";
       const pct = adjType === "bonus" ? bonusForAdj : rightForAdj;
-      applyAdjustmentPrefill({ type: adjType, percent: pct, ltp, autoRun: true });
+      applyAdjustmentPrefill({ type: adjType, percent: pct, ltp, paidUp: resolvedFace, autoRun: true });
     }
   }
 
-  function applyAdjustmentPrefill({ type = "bonus", percent = 0, ltp = 0, autoRun = true } = {}) {
+  function applyAdjustmentPrefill({
+    type = "bonus",
+    percent = 0,
+    ltp = 0,
+    paidUp = 100,
+    autoRun = true,
+  } = {}) {
     const adjType = type === "right" ? "right" : "bonus";
     state.adjustment.type = adjType;
     syncAdjustmentUI();
     const form = document.getElementById("form-adjustment");
     if (!form) return;
     form.querySelector('[name="percent"]').value = String(Number(percent) || 0);
+    const paidInput = form.querySelector('[name="paid_up"]');
+    if (paidInput) {
+      paidInput.value = String(resolveFaceValue(paidUp));
+    }
     if (Number(ltp) > 0) {
       form.querySelector('[name="ltp"]').value = String(ltp);
     }
@@ -187,7 +218,8 @@ export function createToolkitController({ navigate }) {
         const bonus = Number(params.get("bonus") || 0);
         const cash = Number(params.get("cash") || 0);
         const ltp = Number(params.get("ltp") || 0);
-        applyDividendPrefill({ bonus, cash, ltp });
+        const faceValue = resolveFaceValue(params.get("face_value"));
+        applyDividendPrefill({ bonus, cash, ltp, faceValue });
         switchTab("dividend", { updateUrl, replace });
         const qtyInput = document.querySelector('#form-dividend [name="qty"]');
         if (qtyInput && qtyInput.value.trim()) {
@@ -201,7 +233,8 @@ export function createToolkitController({ navigate }) {
         const adjType = params.get("type") === "right" ? "right" : "bonus";
         const percent = Number(params.get("percent") || 0);
         const ltp = Number(params.get("ltp") || 0);
-        applyAdjustmentPrefill({ type: adjType, percent, ltp, autoRun: true });
+        const paidUp = resolveFaceValue(params.get("paid_up"));
+        applyAdjustmentPrefill({ type: adjType, percent, ltp, paidUp, autoRun: true });
         switchTab("adjustment", { updateUrl, replace });
         if (!(ltp > 0)) {
           document.querySelector('#form-adjustment [name="ltp"]')?.focus();
@@ -741,7 +774,7 @@ export function createToolkitController({ navigate }) {
         <div>
           <div class="standby-eyebrow">Dividend &amp; Withholding Tax</div>
           <h2 class="standby-title">Bonus shares &amp; net cash payout</h2>
-          <p class="standby-desc">Calculates 5% withholding tax on both cash dividend and bonus shares valued at par (Rs 100).</p>
+          <p class="standby-desc">Calculates 5% withholding tax on both cash dividend and bonus shares valued at par / face value (default Rs 100).</p>
         </div>
         <div class="formula-box">
           <div class="formula-row"><span>Bonus Tax</span><span>5% × (Bonus Units × Par Value)</span></div>
@@ -1340,10 +1373,11 @@ export function createToolkitController({ navigate }) {
 
   function openDividendCalculator(row) {
     const bonus = Number(row.bonus_percent) || 0;
-    const cash = Number(row.cash_percent) || 0;
+    const faceValue = resolveFaceValue(row.face_value);
+    const cash = resolveDividendCashPercent(row, faceValue);
     const right = Number(row.right_percent) || 0;
     const ltp = Number(row.ltp) || 0;
-    applyDividendPrefill({ bonus, cash, ltp, bonusForAdj: bonus, rightForAdj: right });
+    applyDividendPrefill({ bonus, cash, ltp, faceValue, bonusForAdj: bonus, rightForAdj: right });
     switchTab("dividend");
     const qtyInput = document.querySelector('#form-dividend [name="qty"]');
     if (qtyInput && qtyInput.value.trim()) {
@@ -1356,7 +1390,8 @@ export function createToolkitController({ navigate }) {
   function openAdjustmentCalculator(row, adjType) {
     const ltp = Number(row.ltp) || 0;
     const percent = adjType === "right" ? Number(row.right_percent) || 0 : Number(row.bonus_percent) || 0;
-    applyAdjustmentPrefill({ type: adjType, percent, ltp, autoRun: true });
+    const paidUp = resolveFaceValue(row.face_value);
+    applyAdjustmentPrefill({ type: adjType, percent, ltp, paidUp, autoRun: true });
     switchTab("adjustment");
     if (!(ltp > 0)) {
       document.querySelector('#form-adjustment [name="ltp"]')?.focus();

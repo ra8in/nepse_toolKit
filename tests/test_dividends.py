@@ -11,6 +11,7 @@ import api.index as index_mod
 from api.dividends import (
     DividendService,
     DividendStore,
+    NepseDividendFetcher,
     calculate_last_trading_day,
     merge_announcements,
     parse_agm_notice,
@@ -333,17 +334,23 @@ class FakeFetcher:
             {},
             {"TESTCO": 550.0},
             [],
+            255,
         )
 
     async def fetch_symbol(self, symbol: str):
+        items, ltp_map, _ = await self.fetch_symbol_with_profile(symbol)
+        return items, ltp_map
+
+    async def fetch_symbol_with_profile(self, symbol: str):
         self.calls += 1
         if self.should_fail:
             raise RuntimeError("NEPSE unreachable")
+        sym = symbol.upper()
         return (
             [
                 {
-                    "symbol": symbol.upper(),
-                    "company_name": f"{symbol.upper()} Company",
+                    "symbol": sym,
+                    "company_name": f"{sym} Company",
                     "fiscal_year": "2082-2083",
                     "bonus_percent": 15.0,
                     "cash_percent": 5.0,
@@ -360,16 +367,28 @@ class FakeFetcher:
                     "is_live": False,
                 }
             ],
-            {symbol.upper(): 620.0},
+            {sym: 620.0},
+            {
+                "symbol": sym,
+                "name": f"{sym} Company",
+                "nepse_security_id": 147,
+                "nepse_company_id": 17,
+                "face_value": "10.00" if sym == "SHL" else "100.00",
+                "listed_shares": "117515254",
+                "paid_up_capital": "1175152540",
+                "isin": "NPE168A00002",
+                "listing_date": "1993-02-07",
+            },
         )
 
     async def fetch_batch(self, cursor: int = 0, batch_size: int = 25):
         self.calls += 1
         if self.should_fail:
             raise RuntimeError("NEPSE timeout")
-        items, *_, ltp_map, raw_disclosures = await self.fetch_disclosures()
+        items, *_, ltp_map, raw_disclosures, _payload_id = await self.fetch_disclosures()
         return {
             "items": items,
+            "company_profiles": [],
             "raw_disclosures": raw_disclosures,
             "ltp_map": ltp_map,
             "next_cursor": 1,
@@ -506,11 +525,13 @@ def test_reload_single_symbol_and_invalid_symbol_check(isolated_dividend_service
     assert fetcher.calls == 0
     assert state["reload_at"] is None
 
-    ok = client.post("/api/dividends/reload", json={"symbol": "NABIL"})
+    ok = client.post("/api/dividends/reload", json={"symbol": "SHL"})
     assert ok.status_code == 200
     data = ok.json()
-    assert data["reloaded_symbol"] == "NABIL"
-    assert data["items"][0]["symbol"] == "NABIL"
+    assert data["reloaded_symbol"] == "SHL"
+    assert data["items"][0]["symbol"] == "SHL"
+    assert data["items"][0]["face_value"] == 10.0
+    assert state["snapshot"]["company_profiles"][0]["face_value"] == "10.00"
 
 
 def test_reload_failure_keeps_saved_list_intact(isolated_dividend_service):
@@ -519,7 +540,7 @@ def test_reload_failure_keeps_saved_list_intact(isolated_dividend_service):
 
     res = client.post("/api/dividends/reload", json={})
     assert res.status_code == 502
-    assert "last saved list" in res.json()["message"]
+    assert "current list is unchanged" in res.json()["message"]
 
     saved = client.get("/api/dividends").json()
     assert saved["items"][0]["symbol"] == "OLDCO"
@@ -712,4 +733,123 @@ def test_merge_absorbs_orphan_right_only_record_when_combined_arrives():
     assert merged[0]["right_percent"] == 50.0
     assert merged[0]["book_close_date"] == "2026-12-20"
     assert merged[0]["status"] == "agm_notice"
+
+
+@pytest.mark.anyio
+async def test_fetch_company_profile_prefers_face_value_then_fallback(monkeypatch):
+    fetcher = NepseDividendFetcher()
+    payloads = {
+        # Explicit security.faceValue wins even when paidUpCapital / stockListedShares is 10
+        8032: {
+            "stockListedShares": 8000000.0,
+            "paidUpCapital": 80000000.0,
+            "security": {
+                "faceValue": 100.0,
+                "isin": "NPE392A00008",
+                "listingDate": "2022-01-16",
+                "companyId": {"id": 1645, "companyName": "Buddha Bhumi Nepal Hydropower Company Limited"},
+            },
+        },
+        # Fallback to paidUpCapital / stockListedShares when security.faceValue is missing
+        9213: {
+            "stockListedShares": 31711680.0,
+            "paidUpCapital": 1585584000.0,
+            "security": {
+                "faceValue": None,
+                "isin": "NPE461A00001",
+                "listingDate": "2023-10-10",
+                "companyId": {"id": 2845, "companyName": "HATHWAY INVESTMENT NEPAL LIMITED"},
+            },
+        },
+        # Missing shares/capital does not drop explicit security.faceValue or metadata
+        147: {
+            "stockListedShares": 0,
+            "paidUpCapital": None,
+            "security": {
+                "faceValue": 10.0,
+                "isin": "NPE168A00002",
+                "listingDate": "1993-02-07",
+                "companyId": {"id": 17, "companyName": "Soaltee Hotel Limited"},
+            },
+        },
+    }
+
+    async def fake_post_json(_session, url, payload):
+        assert payload == {"id": 255}
+        sec_id = int(url.rsplit("/", 1)[1])
+        return payloads[sec_id]
+
+    monkeypatch.setattr(fetcher, "_post_json", fake_post_json)
+
+    bnhc = await fetcher._fetch_company_profile(None, "BNHC", 8032, 255, "BNHC")
+    assert bnhc is not None
+    assert bnhc["face_value"] == "100.00"
+
+    hathy = await fetcher._fetch_company_profile(None, "HATHY", 9213, 255, "HATHY")
+    assert hathy is not None
+    assert hathy["face_value"] == "50.00"
+
+    shl = await fetcher._fetch_company_profile(None, "SHL", 147, 255, "SHL")
+    assert shl is not None
+    assert shl["face_value"] == "10.00"
+    assert shl["listed_shares"] is None
+    assert shl["paid_up_capital"] is None
+    assert shl["isin"] == "NPE168A00002"
+
+
+@pytest.mark.anyio
+async def test_fetch_batch_counts_profile_post_errors_without_aborting(monkeypatch):
+    fetcher = NepseDividendFetcher()
+
+    async def fake_fetch_disclosures():
+        return (
+            [],
+            {"SHL": "Soaltee Hotel Limited", "BNHC": "Buddha Bhumi"},
+            {"SHL": 147, "BNHC": 8032},
+            ["BNHC", "SHL"],
+            {},
+            {"SHL": 510.0},
+            [],
+            255,
+        )
+
+    async def fake_records(_session, symbol, _sec_id, company_name, _ltp_map=None):
+        return [
+            {
+                "symbol": symbol,
+                "company_name": company_name,
+                "fiscal_year": "2082-2083",
+                "bonus_percent": 10.0,
+                "cash_percent": 5.0,
+                "right_percent": 0.0,
+                "status": "proposed",
+                "status_label": "Proposed",
+                "source_kind": "dividend",
+            }
+        ]
+
+    async def fake_profile(_session, symbol, sec_id, _payload_id, company_name):
+        if symbol == "BNHC":
+            raise RuntimeError("RemoteDisconnected")
+        return {
+            "symbol": symbol,
+            "name": company_name,
+            "nepse_security_id": sec_id,
+            "nepse_company_id": 17,
+            "face_value": "10.00",
+            "listed_shares": "117515254",
+            "paid_up_capital": "1175152540",
+            "isin": "NPE168A00002",
+            "listing_date": "1993-02-07",
+        }
+
+    monkeypatch.setattr(fetcher, "fetch_disclosures", fake_fetch_disclosures)
+    monkeypatch.setattr(fetcher, "_fetch_company_records", fake_records)
+    monkeypatch.setattr(fetcher, "_fetch_company_profile", fake_profile)
+
+    result = await fetcher.fetch_batch(cursor=0, batch_size=2)
+    assert result["errors"] == 1
+    assert len(result["items"]) == 2
+    assert len(result["company_profiles"]) == 1
+    assert result["company_profiles"][0]["symbol"] == "SHL"
 

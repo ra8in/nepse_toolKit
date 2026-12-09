@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS companies (
     share_group VARCHAR(10),
     status CHAR(1),
     isin VARCHAR(20),
-    face_value NUMERIC(10,2) DEFAULT 100,
+    face_value NUMERIC(10,2),
     listing_date DATE,
     listed_shares NUMERIC(18,2),
     paid_up_capital NUMERIC(20,2),

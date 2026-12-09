@@ -43,7 +43,7 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
    .venv/bin/python -m api.db sync
    ```
 
-   The tables start empty in a new database. Run `python -m api.db sync` once to backfill active equities from NEPSE into Neon, or use **Check Updates** in the app / the scheduled cron endpoint to sync updates over time. Existing Neon records remain in the database; the bundled JSON snapshot is no longer used.
+   Run `python -m api.db sync` for a full NEPSE backfill. It also fills each company's face value from NEPSE's `security.faceValue` (falling back to `paidUpCapital / stockListedShares` if missing); scheduled updates refresh this data in rotating batches and pick up newly listed companies. Existing Neon records remain in the database; the bundled JSON snapshot is no longer used.
 
 3. If you added Neon manually instead of via Vercel Marketplace, copy the **pooled** connection string from Neon’s **Connect** dialog (its hostname contains `-pooler`), add it as `DATABASE_URL` in Vercel **Project Settings → Environment Variables** for **Production**, and redeploy so new functions pick it up. (Vercel Marketplace Neon injects `DATABASE_URL` and `DATABASE_URL_UNPOOLED` automatically; migrations prefer `DATABASE_URL_UNPOOLED` when available.)
 4. Set `CRON_SECRET` in Vercel Environment Variables to authorize `/api/dividends/cron`.
