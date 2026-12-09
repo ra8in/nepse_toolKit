@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { Route, Routes, useLocation, useNavigate } from "react-router";
 import AppShell from "./AppShell.jsx";
-import { CompaniesPage, CompanyPage } from "./pages/CompanyPages.jsx";
+import { CompanyPage } from "./pages/CompanyPage.jsx";
 import { createToolkitController } from "./controller.js";
 import { getRouteView } from "./routes.js";
 import "./styles.css";
@@ -29,7 +29,6 @@ function FrontendApp() {
   }, [location.pathname, location.search, location.hash]);
 
   let companyPage = null;
-  if (route.page === "companies") companyPage = <CompaniesPage />;
   if (route.page === "company") companyPage = <CompanyPage symbol={route.symbol} />;
 
   return (

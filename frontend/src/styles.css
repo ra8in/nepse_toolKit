@@ -1829,14 +1829,12 @@ input.input-error {
   margin-bottom: 16px;
 }
 
-.company-directory,
 .company-profile {
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
-.company-page-heading,
 .company-profile-heading,
 .company-history-heading {
   display: flex;
@@ -1851,71 +1849,16 @@ input.input-error {
   line-height: 1.3;
 }
 
-.company-page-description,
 .company-history-heading p {
   margin: 5px 0 0;
   color: var(--text-2);
   font-size: 0.84rem;
 }
 
-.company-search-label {
-  margin-bottom: -10px;
-}
-
-.company-search {
-  width: 100%;
-  min-height: 44px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--panel-alt);
-  color: var(--text);
-  font: inherit;
-}
-
-.company-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.company-card {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 7px;
-  color: inherit;
-  text-decoration: none;
-  transition: border-color 140ms ease, background-color 140ms ease, transform 120ms ease;
-}
-
-.company-card:hover {
-  border-color: var(--green-border);
-  background: var(--panel-hover);
-  transform: translateY(-1px);
-}
-
-.company-card-symbol,
 .company-profile-symbol {
   color: var(--green);
   font-family: var(--font-mono);
   font-weight: 700;
-}
-
-.company-card-name {
-  min-height: 2.6em;
-  color: var(--text-2);
-  font-size: 0.84rem;
-}
-
-.company-card-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-  color: var(--text-3);
-  font-size: 0.75rem;
 }
 
 .company-state {
@@ -2038,19 +1981,11 @@ input.input-error {
   text-decoration: none;
 }
 
-@media (max-width: 860px) {
-  .company-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 @media (max-width: 560px) {
-  .company-grid,
   .company-profile-stats {
     grid-template-columns: 1fr;
   }
 
-  .company-page-heading,
   .company-profile-heading,
   .company-history-heading {
     flex-direction: column;

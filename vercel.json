@@ -38,7 +38,6 @@
     { "source": "/announcements", "destination": "/index.html" },
     { "source": "/dividends", "destination": "/index.html" },
     { "source": "/latest-dividends", "destination": "/index.html" },
-    { "source": "/companies", "destination": "/index.html" },
     { "source": "/company/:symbol", "destination": "/index.html" },
     { "source": "/calculator", "destination": "/index.html" },
     { "source": "/calculator/:subpath*", "destination": "/index.html" },

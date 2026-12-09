@@ -102,11 +102,6 @@ function toReactNode(node, key, route) {
     props.className = `site-nav-btn${active ? " active" : ""}`;
     props["aria-current"] = active ? "page" : "false";
   }
-  if (id === "nav-companies") {
-    const active = route.page === "companies" || route.page === "company";
-    props.className = `site-nav-btn${active ? " active" : ""}`;
-    props["aria-current"] = active ? "page" : "false";
-  }
   if (id?.startsWith("tab-")) {
     props["aria-selected"] = String(id === `tab-${route.tab}`);
   }

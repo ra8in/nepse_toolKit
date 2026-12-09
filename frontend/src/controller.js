@@ -98,7 +98,7 @@ export function createToolkitController({ navigate }) {
   }
 
   function switchPage(pageKey, { updateUrl = true, replace = false } = {}) {
-    const routedPages = ["companies", "company"];
+    const routedPages = ["company"];
     if (!PAGE_KEYS.includes(pageKey) && !routedPages.includes(pageKey)) return;
     closeRowActionMenu();
     state.page = pageKey;
@@ -112,10 +112,6 @@ export function createToolkitController({ navigate }) {
       }
       if (section) section.hidden = !active;
     }
-    const companiesButton = document.getElementById("nav-companies");
-    const companiesActive = routedPages.includes(pageKey);
-    companiesButton?.classList.toggle("active", companiesActive);
-    companiesButton?.setAttribute("aria-current", companiesActive ? "page" : "false");
     if (updateUrl) {
       updateBrowserUrl(getPagePath(pageKey), { replace });
     }
@@ -178,7 +174,7 @@ export function createToolkitController({ navigate }) {
       switchPage("announcements", { updateUrl, replace });
       return;
     }
-    if (page === "companies" || page === "company") {
+    if (page === "company") {
       switchPage(page, { updateUrl, replace });
       return;
     }
@@ -241,11 +237,9 @@ export function createToolkitController({ navigate }) {
           ? "/"
           : page === "announcements"
             ? "/announcements"
-            : page === "companies"
-              ? "/companies"
-              : page === "company"
-                ? `/company/${encodeURIComponent(symbol)}`
-                : TAB_PATHS[tab || "buysell"];
+            : page === "company"
+              ? `/company/${encodeURIComponent(symbol)}`
+              : TAB_PATHS[tab || "buysell"];
       const canonicalUrl = hashQuery ? `${canonicalPath}?${hashQuery}` : canonicalPath;
       updateBrowserUrl(canonicalUrl, { replace: true });
       applyRoute(canonicalPath, hashQuery, { updateUrl: false });

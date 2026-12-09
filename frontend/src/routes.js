@@ -16,9 +16,6 @@ export function getRouteView(rawPath) {
   if (["announcements", "latest-dividends", "dividends"].includes(cleaned)) {
     return { page: "announcements", tab: "buysell" };
   }
-  if (cleaned === "companies") {
-    return { page: "companies", tab: "buysell" };
-  }
   const companyMatch = cleaned.match(/^company\/([a-z0-9-]+)$/);
   if (companyMatch) {
     return { page: "company", tab: "buysell", symbol: companyMatch[1].toUpperCase() };

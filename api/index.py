@@ -215,7 +215,6 @@ FRONTEND_INDEX = FRONTEND_DIST_DIR / "index.html"
 @app.get("/announcements", include_in_schema=False)
 @app.get("/dividends", include_in_schema=False)
 @app.get("/latest-dividends", include_in_schema=False)
-@app.get("/companies", include_in_schema=False)
 @app.get("/company/{symbol}", include_in_schema=False)
 @app.get("/calculator", include_in_schema=False)
 @app.get("/calculator/{subpath:path}", include_in_schema=False)
