@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import sys
 from pathlib import Path
@@ -47,9 +48,27 @@ app = FastAPI(
     title="NEPSE Toolkit API",
     description="NEPSE Buy/Sell, Price Adjustment, Dividend, Share Averaging (WACC), and Latest Dividends API.",
     version="1.2.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
+logger = logging.getLogger("nepse.api")
 dividend_service = DividendService()
+
+
+def _public_dividend_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Remove implementation details from dividend responses sent to browsers."""
+    public_data = {key: value for key, value in data.items() if key != "source"}
+    items = public_data.get("items")
+    if isinstance(items, list):
+        public_data["items"] = [
+            {key: value for key, value in item.items() if key != "source_kind"}
+            if isinstance(item, dict)
+            else item
+            for item in items
+        ]
+    return public_data
 
 
 class ReloadDividendsRequest(BaseModel):
@@ -108,16 +127,25 @@ async def validation_exception_handler(
     )
 
 
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Keep unexpected exception details in server logs, never in public responses."""
+    logger.error(
+        "Unhandled application error",
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"message": "Something went wrong. Please try again later."},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def verify_cron_secret(authorization: str | None = Header(default=None)) -> None:
     """Protect scheduled update endpoint so visitors cannot trigger it."""
     secret = os.environ.get("CRON_SECRET", "").strip()
-    if not secret:
-        raise HTTPException(
-            status_code=503,
-            detail="CRON_SECRET is not configured on the server.",
-        )
     expected = f"Bearer {secret}"
-    if not authorization or not hmac.compare_digest(authorization, expected):
+    if not secret or not authorization or not hmac.compare_digest(authorization, expected):
         raise HTTPException(status_code=401, detail="Unauthorized.")
 
 
@@ -162,9 +190,17 @@ async def get_saved_dividends() -> JSONResponse:
     """Return latest saved dividends from Neon."""
     try:
         data = await dividend_service.get_saved_dividends()
-        return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
-    except DatabaseUnavailableError as exc:
-        return JSONResponse(status_code=503, content={"message": str(exc)})
+        return JSONResponse(
+            status_code=200,
+            content=_public_dividend_payload(data),
+            headers={"Cache-Control": "no-store"},
+        )
+    except DatabaseUnavailableError:
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Announcements are temporarily unavailable. Please try again later."},
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 @app.post("/api/dividends/reload")
@@ -175,24 +211,38 @@ async def post_reload_dividends(
     symbol = payload.symbol if payload else None
     try:
         data = await dividend_service.reload_live(symbol=symbol)
-        return JSONResponse(status_code=200, content=data, headers={"Cache-Control": "no-store"})
-    except DatabaseUnavailableError as exc:
-        return JSONResponse(status_code=503, content={"message": str(exc)})
+        return JSONResponse(
+            status_code=200,
+            content=_public_dividend_payload(data),
+            headers={"Cache-Control": "no-store"},
+        )
+    except DatabaseUnavailableError:
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Announcements could not be refreshed right now. Please try again later."},
+            headers={"Cache-Control": "no-store"},
+        )
     except ReloadCooldownError as exc:
         return JSONResponse(
             status_code=429,
             content={
-                "message": str(exc),
+                "message": f"Please wait {exc.remaining_seconds} seconds before checking again.",
                 "cooldown_remaining_seconds": exc.remaining_seconds,
             },
         )
-    except ValueError as exc:
-        return JSONResponse(status_code=404, content={"message": str(exc)})
+    except ValueError:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "message": "Enter a valid stock symbol using letters only (for example, NABIL)."
+            },
+        )
     except Exception:
+        logger.exception("Unexpected error while refreshing announcements")
         return JSONResponse(
             status_code=502,
             content={
-                "message": "Could not reach NEPSE right now. Showing last saved list.",
+                "message": "Could not refresh announcements right now. Your current list is unchanged.",
             },
         )
 
@@ -206,18 +256,22 @@ async def run_dividends_cron() -> JSONResponse:
     """Scheduled update: fetch latest NEPSE disclosures and persist them in Neon."""
     try:
         result = await dividend_service.run_scheduled_update()
-        return JSONResponse(status_code=200, content=result)
-    except DatabaseUnavailableError as exc:
+        return JSONResponse(status_code=200, content=_public_dividend_payload(result))
+    except DatabaseUnavailableError:
         return JSONResponse(
             status_code=503,
-            content={"status": "failed", "message": str(exc)},
+            content={
+                "status": "failed",
+                "message": "The scheduled update could not be completed.",
+            },
         )
-    except Exception as exc:
+    except Exception:
+        logger.exception("Unexpected error during scheduled announcement update")
         return JSONResponse(
             status_code=502,
             content={
                 "status": "failed",
-                "message": f"NEPSE scheduled update failed; preserved existing list. ({exc})",
+                "message": "The scheduled update could not be completed.",
             },
         )
 
@@ -242,7 +296,7 @@ def serve_frontend_page(request: Request, symbol: str | None = None) -> Response
     if not FRONTEND_INDEX.exists():
         raise HTTPException(
             status_code=503,
-            detail="Frontend build is missing. Run `npm --prefix frontend run build` or use the Vite dev server.",
+            detail="This page is temporarily unavailable.",
         )
     return FileResponse(
         FRONTEND_INDEX,

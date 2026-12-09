@@ -22,7 +22,6 @@ export function createToolkitController({ navigate }) {
       items: [],
       lastUpdated: null,
       reloadedAt: null,
-      source: "neon",
       loadError: false,
       filterType: "dividends",
       bookCloseSort: "none", // 'none' | 'soon' | 'open'
@@ -1141,15 +1140,10 @@ export function createToolkitController({ navigate }) {
     if (!meta) return;
     if (state.dividends.loadError) {
       meta.innerHTML =
-        '<span>Saved announcements unavailable</span><span class="meta-pill">Database Unavailable</span>';
+        '<span>Announcements temporarily unavailable</span>';
       return;
     }
-    const sourceLabels = {
-      neon: state.dividends.lastUpdated ? "NEPSE Synced" : "Neon DB",
-      nepse_saved: "NEPSE Synced",
-      nepse_live: "Live Check",
-    };
-    const sourceTag = sourceLabels[state.dividends.source] || "Neon DB";
+    const sourceTag = state.dividends.lastUpdated ? "NEPSE Synced" : "Awaiting updates";
     const parts = [
       `<span>Last updated: ${escapeHtml(formatNptTime(state.dividends.lastUpdated))}</span>`,
       `<span class="meta-pill">${escapeHtml(sourceTag)}</span>`,
@@ -1647,13 +1641,10 @@ export function createToolkitController({ navigate }) {
       const res = await fetch("/api/dividends");
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(
-          data?.message || data?.detail || "Unable to load saved dividend announcements right now."
-        );
+        throw new Error("Announcements are temporarily unavailable. Please try again later.");
       }
       state.dividends.items = Array.isArray(data?.items) ? data.items : [];
       state.dividends.lastUpdated = data?.last_updated || null;
-      state.dividends.source = data?.source || "neon";
       state.dividends.loadError = false;
       state.dividends.page = 1;
       if (errBanner) {
@@ -1664,12 +1655,11 @@ export function createToolkitController({ navigate }) {
         startCooldown(data.cooldown_remaining_seconds);
       }
       renderDividendsList();
-    } catch (err) {
+    } catch {
       state.dividends.loadError = true;
       state.dividends.items = [];
       if (errBanner) {
-        errBanner.textContent =
-          err?.message || "Unable to load saved dividend announcements right now.";
+        errBanner.textContent = "Announcements are temporarily unavailable. Please try again later.";
         errBanner.hidden = false;
       }
       renderDividendsList();
@@ -1698,15 +1688,20 @@ export function createToolkitController({ navigate }) {
       if (res.status === 429) {
         const rem = Number(data?.cooldown_remaining_seconds || 0);
         if (rem > 0) startCooldown(rem);
-        errBanner.textContent =
-          data?.message || `Please wait ${formatSeconds(rem)} before checking again.`;
+        errBanner.textContent = `Please wait ${formatSeconds(rem)} before checking again.`;
+        errBanner.hidden = false;
+        return;
+      }
+
+      if (res.status === 404) {
+        errBanner.textContent = "Enter a valid stock symbol using letters only (for example, NABIL).";
         errBanner.hidden = false;
         return;
       }
 
       if (!res.ok) {
         errBanner.textContent =
-          data?.message || "Could not reach NEPSE right now. Showing last saved list.";
+          "Could not refresh announcements right now. Your current list is unchanged.";
         errBanner.hidden = false;
         return;
       }
@@ -1714,7 +1709,6 @@ export function createToolkitController({ navigate }) {
       state.dividends.items = Array.isArray(data.items) ? data.items : state.dividends.items;
       state.dividends.lastUpdated = data.last_updated || state.dividends.lastUpdated;
       state.dividends.reloadedAt = data.reloaded_at || new Date().toISOString();
-      state.dividends.source = data.source || state.dividends.source;
       state.dividends.loadError = false;
       if (data.cooldown_remaining_seconds > 0) {
         startCooldown(data.cooldown_remaining_seconds);

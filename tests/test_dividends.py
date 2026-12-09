@@ -486,6 +486,8 @@ def test_reload_enforces_cooldown_and_saves_merged_records(isolated_dividend_ser
 
     # Subsequent GET /api/dividends returns persisted TESTCO without calling NEPSE
     after_get = client.get("/api/dividends").json()
+    assert "source" not in after_get
+    assert all("source_kind" not in item for item in after_get["items"])
     assert after_get["items"][0]["symbol"] == "TESTCO"
     assert fetcher.calls == 1
 
@@ -553,13 +555,16 @@ def test_frontend_page_routes_serve_html_and_keep_api():
 def test_cron_requires_secret_and_preserves_list_on_failure(isolated_dividend_service, monkeypatch):
     _, fetcher, state = isolated_dividend_service
 
-    # Unconfigured CRON_SECRET fails closed with 503
+    # A missing or incorrect CRON_SECRET uses the same public response.
     monkeypatch.delenv("CRON_SECRET", raising=False)
-    assert client.post("/api/dividends/cron").status_code == 503
+    missing_secret = client.post("/api/dividends/cron")
+    assert missing_secret.status_code == 401
 
     # Wrong or missing Authorization returns 401
     monkeypatch.setenv("CRON_SECRET", "super-secret-token-123")
-    assert client.post("/api/dividends/cron").status_code == 401
+    missing_authorization = client.post("/api/dividends/cron")
+    assert missing_authorization.status_code == 401
+    assert missing_authorization.json() == missing_secret.json()
     assert (
         client.get("/api/dividends/cron", headers={"Authorization": "Bearer wrong"}).status_code
         == 401
@@ -572,6 +577,8 @@ def test_cron_requires_secret_and_preserves_list_on_failure(isolated_dividend_se
         headers={"Authorization": "Bearer super-secret-token-123"},
     )
     assert failed.status_code == 502
+    assert "Neon" not in failed.json()["message"]
+    assert "Traceback" not in failed.json()["message"]
     assert client.get("/api/dividends").json()["items"][0]["symbol"] == "OLDCO"
 
     # Successful cron update writes new data
@@ -595,11 +602,13 @@ def test_missing_database_url_returns_503_across_endpoints(isolated_dividend_ser
 
     get_res = client.get("/api/dividends")
     assert get_res.status_code == 503
-    assert "DATABASE_URL" in get_res.json()["message"]
+    assert "DATABASE_URL" not in get_res.json()["message"]
+    assert "Neon" not in get_res.json()["message"]
 
     reload_res = client.post("/api/dividends/reload", json={})
     assert reload_res.status_code == 503
-    assert "DATABASE_URL" in reload_res.json()["message"]
+    assert "DATABASE_URL" not in reload_res.json()["message"]
+    assert "Neon" not in reload_res.json()["message"]
 
     cron_res = client.post(
         "/api/dividends/cron",
@@ -610,12 +619,14 @@ def test_missing_database_url_returns_503_across_endpoints(isolated_dividend_ser
     assert fetcher.calls == 0
 
 
-def test_get_dividends_empty_db_returns_empty_neon_response(isolated_dividend_service, monkeypatch):
+def test_get_dividends_empty_store_returns_provider_neutral_response(
+    isolated_dividend_service, monkeypatch
+):
     monkeypatch.setattr("api.dividends.load_dividend_snapshot", lambda: None)
     res = client.get("/api/dividends")
     assert res.status_code == 200
     data = res.json()
-    assert data["source"] == "neon"
+    assert "source" not in data
     assert data["last_updated"] is None
     assert data["items"] == []
 

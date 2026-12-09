@@ -16,7 +16,7 @@ function useSavedAnnouncements() {
       .then(async (response) => {
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
-          throw new Error(data.detail || data.message || "Could not load company history.");
+          throw new Error("Company history is temporarily unavailable. Please try again later.");
         }
         return data;
       })
@@ -30,7 +30,12 @@ function useSavedAnnouncements() {
       })
       .catch((error) => {
         if (error.name === "AbortError") return;
-        setResult({ items: [], loading: false, error: error.message, lastUpdated: null });
+        setResult({
+          items: [],
+          loading: false,
+          error: "Company history is temporarily unavailable. Please try again later.",
+          lastUpdated: null,
+        });
       });
 
     return () => controller.abort();
