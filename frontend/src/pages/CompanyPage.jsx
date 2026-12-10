@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
+import {
+  formatCashDisplay,
+  formatDividendPct,
+  formatNepaliNumber,
+  formatTotalDividend,
+  isDividendRow,
+  isRightOnlyRow,
+} from "../dividendFormat.js";
 
 function useSavedAnnouncements() {
   const [result, setResult] = useState({
@@ -51,56 +59,10 @@ function eventTime(item) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function formatNepaliNumber(value, decimals = 2) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return "0.00";
-  const sign = num < 0 ? "-" : "";
-  const absFixed = Math.abs(num).toFixed(decimals);
-  const [intPart, decPart] = absFixed.split(".");
-
-  if (intPart.length <= 3) {
-    return `${sign}${intPart}${decimals > 0 ? "." + decPart : ""}`;
-  }
-
-  const lastThree = intPart.slice(-3);
-  const remaining = intPart.slice(0, -3);
-  const grouped = remaining.replace(/\B(?=(\d{2})+(?!\d))/g, ",");
-  return `${sign}${grouped},${lastThree}${decimals > 0 ? "." + decPart : ""}`;
-}
-
 function formatPrice(value) {
   const price = Number(value);
   if (!Number.isFinite(price) || price <= 0) return "—";
   return `Rs ${formatNepaliNumber(price, 2)}`;
-}
-
-function formatDividendPct(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num) || num <= 0) return "-";
-  return `${num.toFixed(2)}%`;
-}
-
-function formatCashDisplay(item) {
-  const num = Number(item.cash_percent);
-  if (!Number.isFinite(num) || num <= 0) return "-";
-  if (item.cash_is_per_share) {
-    return `Rs ${formatNepaliNumber(num, 2)}/sh`;
-  }
-  return `${num.toFixed(2)}%`;
-}
-
-function formatTotalDividend(item) {
-  const bonus = Number(item.bonus_percent) || 0;
-  const cash = Number(item.cash_percent) || 0;
-  if (item.cash_is_per_share && cash > 0) {
-    if (bonus > 0) {
-      return `${bonus.toFixed(2)}% + Rs ${formatNepaliNumber(cash, 2)}/sh`;
-    }
-    return `Rs ${formatNepaliNumber(cash, 2)}/sh`;
-  }
-  const total = (bonus > 0 ? bonus : 0) + (cash > 0 ? cash : 0);
-  if (!Number.isFinite(total) || total <= 0) return "-";
-  return `${total.toFixed(2)}%`;
 }
 
 function formatFyShort(fy) {
@@ -162,7 +124,7 @@ function summarizeAction(item) {
   if (Number(item.bonus_percent) > 0 && Number(item.cash_percent) > 0) return "Bonus + cash dividend";
   if (Number(item.bonus_percent) > 0) return "Bonus dividend";
   if (Number(item.cash_percent) > 0) return "Cash dividend";
-  return "Corporate action";
+  return "No dividend (0%)";
 }
 
 function companyHistory(items) {
@@ -329,7 +291,7 @@ export function CompanyPage({ symbol }) {
   );
   const history = useMemo(() => companyHistory(records), [records]);
   const hasDividends = useMemo(
-    () => history.some((item) => Number(item.bonus_percent) > 0 || Number(item.cash_percent) > 0),
+    () => history.some((item) => isDividendRow(item)),
     [history]
   );
   const hasRights = useMemo(
@@ -338,7 +300,7 @@ export function CompanyPage({ symbol }) {
   );
   const visibleHistory = useMemo(() => {
     if (filterType === "dividends") {
-      return history.filter((item) => Number(item.bonus_percent) > 0 || Number(item.cash_percent) > 0);
+      return history.filter((item) => isDividendRow(item));
     }
     if (filterType === "right") {
       return history.filter((item) => Number(item.right_percent) > 0);
@@ -515,10 +477,10 @@ export function CompanyPage({ symbol }) {
                             </span>
                           </div>
                         </td>
-                        <td className="num pct-col">{formatDividendPct(item.bonus_percent)}</td>
+                        <td className="num pct-col">{isRightOnlyRow(item) ? "-" : formatDividendPct(item.bonus_percent)}</td>
                         <td className="num pct-col cash-col"><CashCell item={item} kind="cash" /></td>
                         <td className="num pct-col total-col"><CashCell item={item} kind="total" /></td>
-                        <td className="num pct-col">{formatDividendPct(item.right_percent)}</td>
+                        <td className="num pct-col">{Number(item.right_percent) > 0 ? formatDividendPct(item.right_percent) : "-"}</td>
                         <td className="num">
                           <div className="date-stack">
                             <span>{item.book_close_date || "-"}</span>
@@ -567,8 +529,7 @@ export function CompanyPage({ symbol }) {
                 const isMenuOpen = openMenu?.key === menuKey;
                 const rightNum = Number(item.right_percent) || 0;
                 const bonusNum = Number(item.bonus_percent) || 0;
-                const cashNum = Number(item.cash_percent) || 0;
-                const isRightOnly = rightNum > 0 && bonusNum <= 0 && cashNum <= 0;
+                const isRightOnly = isRightOnlyRow(item);
 
                 return (
                   <article className="div-card company-history-card" key={`card-${rowKey}`}>

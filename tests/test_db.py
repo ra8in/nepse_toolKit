@@ -536,3 +536,37 @@ def test_save_snapshot_preserves_explicit_face_value_and_partial_profiles(monkey
     assert update_params[19] == Decimal("10.00")
     assert update_params[20] is None
     assert update_params[21] is None
+
+
+def test_save_snapshot_persists_zero_percent_dividend_row(monkeypatch):
+    state = _patch_fake_db(monkeypatch)
+    saved = db.save_dividend_snapshot(
+        {
+            "last_updated": "2026-12-10T09:00:00+00:00",
+            "batch_cursor": 0,
+            "total_companies": 281,
+            "items": [
+                {
+                    "symbol": "NMBMF",
+                    "company_name": "NMB Microfinance Bittiya Sanstha Ltd.",
+                    "fiscal_year": "2082-2083",
+                    "bonus_percent": 0.0,
+                    "cash_percent": 0.0,
+                    "right_percent": 0.0,
+                    "status": "proposed",
+                    "source_kind": "disclosure",
+                    "announcement_date": "2026-12-10",
+                    "headline": "NMBMF Notice [NMBMF]",
+                }
+            ],
+        },
+        update_cursor=False,
+    )
+    assert saved["items_saved"] == 1
+    _, action_params = next(
+        (sql, params) for sql, params in state["queries"] if "INSERT INTO corporate_actions" in sql
+    )
+    assert action_params[2] == "dividend"
+    assert action_params[4] == Decimal("0.0")
+    assert action_params[5] == Decimal("0.0")
+    assert action_params[7] is None

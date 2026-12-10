@@ -49,6 +49,15 @@ _PER_SHARE_RE = re.compile(
     r"\(?\s*(?:NPR|Rs\.?|रू\.?)?\s*(\d+(?:\.\d+)?)\s*(?:/-\s*)?(?:per\s+(?:equity\s+)?share)\s*\)?",
     re.IGNORECASE,
 )
+_ZERO_DIVIDEND_TEXT_RE = re.compile(
+    r"\b(?:dividend\s+declaration|no\s+dividend|nil\s+dividend|zero\s+dividend|"
+    r"not\s+(?:to\s+)?(?:declare|propose|distribute)\s+(?:any\s+)?dividend)\b",
+    re.IGNORECASE,
+)
+_NON_DECLARATION_DIVIDEND_RE = re.compile(
+    r"\b(?:unclaimed|deposited|warrant)\b",
+    re.IGNORECASE,
+)
 _TEXT_CASH_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(?:cash|नगद)", re.IGNORECASE)
 _TEXT_BONUS_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(?:bonus|बोनस)", re.IGNORECASE)
 _TEXT_RIGHT_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*(?:right|हकप्रद)", re.IGNORECASE)
@@ -292,6 +301,17 @@ def _extract_amounts_from_text(
     return bonus, cash, right, cash_is_per_share
 
 
+def _is_explicit_zero_dividend_disclosure(
+    combined: str,
+    bonus_m: re.Match[str] | None,
+    cash_m: re.Match[str] | None,
+) -> bool:
+    """Allow 0/0 disclosures only when the notice explicitly declares a dividend (not plain AGMs/unclaimed)."""
+    if _NON_DECLARATION_DIVIDEND_RE.search(combined):
+        return False
+    return bool(bonus_m or cash_m or _ZERO_DIVIDEND_TEXT_RE.search(combined))
+
+
 def _enrich_timing_and_ltp(
     item: dict[str, Any], ltp_map: dict[str, float] | None = None
 ) -> dict[str, Any]:
@@ -355,7 +375,8 @@ def parse_disclosure_item(
             cash_is_per_share = True
 
     if bonus == 0.0 and cash == 0.0 and right == 0.0:
-        return None
+        if not _is_explicit_zero_dividend_disclosure(combined, bonus_m, cash_m):
+            return None
 
     ann_date, ann_time = _split_datetime(item.get("addedDate"))
     book_close_date = parse_and_validate_book_close(
@@ -410,7 +431,9 @@ def parse_dividend_notice(
     if bonus == 0.0 and cash == 0.0 and right == 0.0:
         bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
     if bonus == 0.0 and cash == 0.0 and right == 0.0:
-        return None
+        has_explicit_zero_dn = dn.get("bonusShare") is not None or dn.get("cashDividend") is not None
+        if not has_explicit_zero_dn:
+            return None
 
     fy_obj = dn.get("financialYear") or {}
     fy = _normalize_fy(fy_obj.get("fyNameNepali") or fy_obj.get("fyName")) or _extract_fy(headline, body)

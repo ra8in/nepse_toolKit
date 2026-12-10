@@ -996,6 +996,10 @@ input.input-error {
   margin: 0;
 }
 
+.site-footer p + p {
+  margin-top: 6px;
+}
+
 /* Fee Schedule Modal Dialog */
 .rates-dialog {
   margin: auto;
@@ -1732,6 +1736,14 @@ input.input-error {
 .page-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.page-ellipsis {
+  padding: 0 4px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  user-select: none;
 }
 
 .source-credit {

@@ -853,3 +853,155 @@ async def test_fetch_batch_counts_profile_post_errors_without_aborting(monkeypat
     assert len(result["company_profiles"]) == 1
     assert result["company_profiles"][0]["symbol"] == "SHL"
 
+
+def test_zero_percent_dividend_declarations_parsed_and_plain_agms_skipped():
+    company_map = {
+        "NMBMF": "NMB Microfinance Bittiya Sanstha Ltd.",
+        "BUNGAL": "Bungal Hydro Limited",
+        "MPFL": "Manjushree Finance Limited",
+    }
+
+    # Explicit 0% bonus + 0% cash declaration (e.g. NMBMF) is kept
+    zero_disc = parse_disclosure_item(
+        {
+            "newsHeadline": "NMBMF Notice [NMBMF] ",
+            "newsBody": "Dividend Declaration of NMBMF\nFiscal Year: 2082-2083",
+            "addedDate": "2026-12-10T08:52:40.747",
+        },
+        company_map,
+    )
+    assert zero_disc is not None
+    assert zero_disc["symbol"] == "NMBMF"
+    assert zero_disc["fiscal_year"] == "2082-2083"
+    assert zero_disc["bonus_percent"] == 0.0
+    assert zero_disc["cash_percent"] == 0.0
+    assert zero_disc["right_percent"] == 0.0
+
+    zero_dn = parse_dividend_notice(
+        "NMBMF",
+        company_map["NMBMF"],
+        {
+            "companyNews": {
+                "newsHeadline": "NMBMF Notice [NMBMF]",
+                "newsBody": "Dividend Declaration of NMBMF\nFiscal Year: 2082-2083",
+                "addedDate": "2026-12-10T08:52:40.747",
+                "dividendsNotice": {
+                    "cashDividend": 0.0,
+                    "bonusShare": 0.0,
+                    "rightShare": 0.0,
+                    "financialYear": {"fyNameNepali": "2082-2083"},
+                },
+            }
+        },
+    )
+    assert zero_dn is not None
+    assert zero_dn["bonus_percent"] == 0.0
+    assert zero_dn["cash_percent"] == 0.0
+
+    # Plain AGM without dividend rates stays ignored in both disclosure and agm parsers
+    plain_agm_disc = parse_disclosure_item(
+        {
+            "newsHeadline": "AGM Notice [BUNGAL]",
+            "newsBody": "Annual General Meeting of BUNGAL\nFiscal Year: 2082-2083\nBook Close Date: 12/29/2026",
+            "addedDate": "2026-12-10T09:00:00",
+        },
+        company_map,
+    )
+    assert plain_agm_disc is None
+
+    plain_agm_notice = parse_agm_notice(
+        "NMBMF",
+        company_map["NMBMF"],
+        {
+            "companyNews": {
+                "newsHeadline": "13th AGM [NMBMF]",
+                "newsBody": "Annual General Meeting of NMBMF\nFiscal Year: 2081-2082",
+                "addedDate": "2026-03-20T10:00:00",
+                "agmNotice": {
+                    "bookCloseDate": "2026-03-31",
+                    "cashDividend": 0.0,
+                    "bonusShare": 0.0,
+                },
+            }
+        },
+    )
+    assert plain_agm_notice is None
+
+    # Unclaimed dividend notices are not treated as 0% declarations
+    unclaimed = parse_disclosure_item(
+        {
+            "newsHeadline": "Notice on Unclaimed Dividend [MPFL]",
+            "newsBody": "Notice regarding unclaimed cash dividend collection.",
+            "addedDate": "2026-12-10T10:00:00",
+        },
+        company_map,
+    )
+    assert unclaimed is None
+
+    # Merging 0/0 dividend with a right issue in same FY keeps both distinct
+    merged = merge_announcements(
+        [zero_disc],
+        [
+            {
+                "symbol": "NMBMF",
+                "company_name": company_map["NMBMF"],
+                "fiscal_year": "2082-2083",
+                "bonus_percent": 0.0,
+                "cash_percent": 0.0,
+                "right_percent": 50.0,
+                "announcement_date": "2026-12-10",
+                "status": "proposed",
+                "status_label": "Proposed",
+                "source_kind": "disclosure",
+            }
+        ],
+    )
+    assert len(merged) == 2
+
+
+def test_reload_check_updates_saves_zero_percent_dividend(isolated_dividend_service, monkeypatch):
+    _, fetcher, state = isolated_dividend_service
+
+    async def zero_disclosures():
+        fetcher.calls += 1
+        return (
+            [
+                {
+                    "symbol": "NMBMF",
+                    "company_name": "NMB Microfinance Bittiya Sanstha Ltd.",
+                    "fiscal_year": "2082-2083",
+                    "bonus_percent": 0.0,
+                    "cash_percent": 0.0,
+                    "cash_is_per_share": False,
+                    "right_percent": 0.0,
+                    "book_close_date": None,
+                    "last_trading_day": None,
+                    "announcement_date": "2026-12-10",
+                    "announcement_time": "08:52",
+                    "ltp": 490.0,
+                    "status": "proposed",
+                    "status_label": "Proposed",
+                    "source_kind": "disclosure",
+                    "headline": "NMBMF Notice [NMBMF]",
+                    "is_live": False,
+                }
+            ],
+            {},
+            {},
+            ["NMBMF"],
+            {},
+            {"NMBMF": 490.0},
+            [],
+            255,
+        )
+
+    monkeypatch.setattr(fetcher, "fetch_disclosures", zero_disclosures)
+    res = client.post("/api/dividends/reload", json={})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["saved"] is True
+    assert body["items"][0]["symbol"] == "NMBMF"
+    assert body["items"][0]["bonus_percent"] == 0.0
+    assert body["items"][0]["cash_percent"] == 0.0
+    assert state["snapshot"]["items"][0]["symbol"] == "NMBMF"
+

@@ -1,9 +1,18 @@
 import { getRouteView, TAB_PATHS } from "./routes.js";
+import {
+  formatCashDisplay,
+  formatDividendPct,
+  formatNepaliNumber,
+  formatTotalDividend,
+  isDividendRow,
+  isRightOnlyRow,
+} from "./dividendFormat.js";
 
 export function createToolkitController({ navigate }) {
   const PAGE_KEYS = ["home", "calculator", "announcements"];
   const TAB_KEYS = ["buysell", "adjustment", "dividend", "averaging"];
-  const DIVIDENDS_PAGE_SIZE = 50;
+  const DIVIDENDS_DESKTOP_PAGE_SIZE = 50;
+  const DIVIDENDS_MOBILE_PAGE_SIZE = 10;
 
   const state = {
     page: "home",
@@ -36,22 +45,12 @@ export function createToolkitController({ navigate }) {
 
   const debounceTimers = {};
   let activeMenuTrigger = null;
+  let dividendsPageSize = getDividendsPageSize();
 
-  function formatNepaliNumber(value, decimals = 2) {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return "0.00";
-    const sign = num < 0 ? "-" : "";
-    const absFixed = Math.abs(num).toFixed(decimals);
-    const [intPart, decPart] = absFixed.split(".");
-
-    if (intPart.length <= 3) {
-      return `${sign}${intPart}${decimals > 0 ? "." + decPart : ""}`;
-    }
-
-    const lastThree = intPart.slice(-3);
-    const remaining = intPart.slice(0, -3);
-    const grouped = remaining.replace(/\B(?=(\d{2})+(?!\d))/g, ",");
-    return `${sign}${grouped},${lastThree}${decimals > 0 ? "." + decPart : ""}`;
+  function getDividendsPageSize() {
+    return window.matchMedia("(max-width: 759px)").matches
+      ? DIVIDENDS_MOBILE_PAGE_SIZE
+      : DIVIDENDS_DESKTOP_PAGE_SIZE;
   }
 
   function formatRs(value, { signed = false } = {}) {
@@ -1042,35 +1041,6 @@ export function createToolkitController({ navigate }) {
     );
   }
 
-  function formatDividendPct(value) {
-    const num = Number(value);
-    if (!Number.isFinite(num) || num <= 0) return "-";
-    return `${num.toFixed(2)}%`;
-  }
-
-  function formatCashDisplay(item) {
-    const num = Number(item.cash_percent);
-    if (!Number.isFinite(num) || num <= 0) return "-";
-    if (item.cash_is_per_share) {
-      return `Rs ${formatNepaliNumber(num, 2)}/sh`;
-    }
-    return `${num.toFixed(2)}%`;
-  }
-
-  function formatTotalDividend(item) {
-    const bonus = Number(item.bonus_percent) || 0;
-    const cash = Number(item.cash_percent) || 0;
-    if (item.cash_is_per_share && cash > 0) {
-      if (bonus > 0) {
-        return `${bonus.toFixed(2)}% + Rs ${formatNepaliNumber(cash, 2)}/sh`;
-      }
-      return `Rs ${formatNepaliNumber(cash, 2)}/sh`;
-    }
-    const total = (bonus > 0 ? bonus : 0) + (cash > 0 ? cash : 0);
-    if (!Number.isFinite(total) || total <= 0) return "-";
-    return `${total.toFixed(2)}%`;
-  }
-
   function formatTableAmountHtml(item, kind) {
     const bonus = Number(item.bonus_percent) || 0;
     const cash = Number(item.cash_percent) || 0;
@@ -1211,7 +1181,7 @@ export function createToolkitController({ navigate }) {
     const list = state.dividends.items.filter((item) => {
       if (f === "right") {
         if (!(Number(item.right_percent) > 0)) return false;
-      } else if (!(Number(item.bonus_percent) > 0) && !(Number(item.cash_percent) > 0)) {
+      } else if (!isDividendRow(item)) {
         return false;
       }
       const announcementDate = item.announcement_date || "";
@@ -1421,7 +1391,7 @@ export function createToolkitController({ navigate }) {
       if (right > 0) {
         items.push(`<button type="button" class="row-menu-item primary" role="menuitem" data-menu-action="adjust-right"><span>Adjust Right Price</span><span class="menu-pct">${right.toFixed(2)}%</span></button>`);
       }
-      if (bonus > 0 || cash > 0) {
+      if (bonus > 0 || cash > 0 || isDividendRow(row)) {
         items.push(`<button type="button" class="row-menu-item" role="menuitem" data-menu-action="dividend"><span>Calculate Dividend</span></button>`);
       }
     } else {
@@ -1495,12 +1465,12 @@ export function createToolkitController({ navigate }) {
       symbol: escapeHtml(item.symbol),
       companyName: escapeHtml(item.company_name || item.symbol),
       headerBadges,
-      bonusTxt: escapeHtml(formatDividendPct(item.bonus_percent)),
+      bonusTxt: escapeHtml(isRightOnlyRow(item) ? "-" : formatDividendPct(item.bonus_percent)),
       cashTxt: escapeHtml(formatCashDisplay(item)),
       totalTxt: escapeHtml(formatTotalDividend(item)),
       cashTableHtml: formatTableAmountHtml(item, "cash"),
       totalTableHtml: formatTableAmountHtml(item, "total"),
-      rightTxt: escapeHtml(formatDividendPct(item.right_percent)),
+      rightTxt: escapeHtml(Number(item.right_percent) > 0 ? formatDividendPct(item.right_percent) : "-"),
       ltpTxt: escapeHtml(formatLtp(item.ltp)),
       bcTxt: escapeHtml(item.book_close_date || "-"),
       ldTxt: escapeHtml(ldTxt),
@@ -1512,20 +1482,46 @@ export function createToolkitController({ navigate }) {
     };
   }
 
+  function buildPaginationPages(totalPages, page) {
+    if (totalPages <= 7) {
+      return Array.from({ length: totalPages }, (_, idx) => idx + 1);
+    }
+    const pages = new Set([1, totalPages, page - 1, page, page + 1]);
+    if (page <= 3) {
+      pages.add(2);
+      pages.add(3);
+      pages.add(4);
+    }
+    if (page >= totalPages - 2) {
+      pages.add(totalPages - 1);
+      pages.add(totalPages - 2);
+      pages.add(totalPages - 3);
+    }
+    const sorted = [...pages].filter((p) => p >= 1 && p <= totalPages).sort((a, b) => a - b);
+    const items = [];
+    for (let i = 0; i < sorted.length; i += 1) {
+      if (i > 0 && sorted[i] - sorted[i - 1] > 1) {
+        items.push("...");
+      }
+      items.push(sorted[i]);
+    }
+    return items;
+  }
+
   function buildPaginationHtml(totalRows, totalPages, page, startIdx, endIdx) {
     const summary = `Showing ${startIdx + 1}-${endIdx} of ${totalRows}`;
     if (totalPages <= 1) {
       return `<div class="dividends-pagination"><span class="page-summary">${summary}</span></div>`;
     }
 
-    const pageButtons = [];
-    for (let p = 1; p <= totalPages; p += 1) {
-      const activeCls = p === page ? " active" : "";
-      const currentAttr = p === page ? ' aria-current="page"' : "";
-      pageButtons.push(
-        `<button type="button" class="page-btn${activeCls}" data-div-page="${p}"${currentAttr}>${p}</button>`
-      );
-    }
+    const pageButtons = buildPaginationPages(totalPages, page).map((entry) => {
+      if (entry === "...") {
+        return `<span class="page-ellipsis" aria-hidden="true">…</span>`;
+      }
+      const activeCls = entry === page ? " active" : "";
+      const currentAttr = entry === page ? ' aria-current="page"' : "";
+      return `<button type="button" class="page-btn${activeCls}" data-div-page="${entry}"${currentAttr}>${entry}</button>`;
+    });
 
     return `
       <div class="dividends-pagination">
@@ -1564,12 +1560,12 @@ export function createToolkitController({ navigate }) {
     }
 
     const rows = getFilteredDividends();
-    const totalPages = Math.max(1, Math.ceil(rows.length / DIVIDENDS_PAGE_SIZE));
+    const totalPages = Math.max(1, Math.ceil(rows.length / dividendsPageSize));
     if (state.dividends.page > totalPages) state.dividends.page = totalPages;
     if (state.dividends.page < 1) state.dividends.page = 1;
 
-    const startIdx = (state.dividends.page - 1) * DIVIDENDS_PAGE_SIZE;
-    const endIdx = Math.min(rows.length, startIdx + DIVIDENDS_PAGE_SIZE);
+    const startIdx = (state.dividends.page - 1) * dividendsPageSize;
+    const endIdx = Math.min(rows.length, startIdx + dividendsPageSize);
     const pageRows = rows.slice(startIdx, endIdx);
     const views = pageRows.map((item, idx) => buildDividendRowView(item, idx, { isRightTab }));
 
@@ -1822,9 +1818,7 @@ export function createToolkitController({ navigate }) {
         const matched = state.dividends.items.filter(
           (it) => String(it.symbol || "").toUpperCase() === symbol
         );
-        const hasDiv = matched.some(
-          (it) => Number(it.bonus_percent) > 0 || Number(it.cash_percent) > 0
-        );
+        const hasDiv = matched.some((it) => isDividendRow(it));
         const hasRight = matched.some((it) => Number(it.right_percent) > 0);
         if (!hasDiv && hasRight) {
           setDividendsFilter("right");
@@ -2153,7 +2147,16 @@ export function createToolkitController({ navigate }) {
   });
 
   window.addEventListener("scroll", closeRowActionMenu, { passive: true, capture: true });
-  window.addEventListener("resize", closeRowActionMenu, { passive: true });
+  window.addEventListener("resize", () => {
+    closeRowActionMenu();
+    const nextPageSize = getDividendsPageSize();
+    if (nextPageSize === dividendsPageSize) return;
+
+    const firstVisibleRow = (state.dividends.page - 1) * dividendsPageSize;
+    dividendsPageSize = nextPageSize;
+    state.dividends.page = Math.floor(firstVisibleRow / dividendsPageSize) + 1;
+    renderDividendsList();
+  }, { passive: true });
 
   // Init
   syncBuySellUI();
