@@ -1005,3 +1005,197 @@ def test_reload_check_updates_saves_zero_percent_dividend(isolated_dividend_serv
     assert body["items"][0]["cash_percent"] == 0.0
     assert state["snapshot"]["items"][0]["symbol"] == "NMBMF"
 
+
+def test_zero_percent_agm_company_news_and_phrasings_for_new_listings():
+    # Newly listed company not yet in company_map announcing 0% only via headline wording
+    bnl_give = parse_disclosure_item(
+        {
+            "newsHeadline": "Decision not to give the dividend [NEWCO]",
+            "newsBody": "For Fiscal Year: 2082-2083",
+            "addedDate": "2026-12-11T10:19:05.707",
+        },
+        company_map={},
+    )
+    assert bnl_give is not None
+    assert bnl_give["symbol"] == "NEWCO"
+    assert bnl_give["fiscal_year"] == "2082-2083"
+    assert bnl_give["bonus_percent"] == 0.0
+    assert bnl_give["cash_percent"] == 0.0
+
+    # Explicit 0% in AGM notice and company_news (including "to not declare a dividend" & "0% dividend")
+    agm_zero = parse_agm_notice(
+        "NEWCO",
+        "New Hydro Limited",
+        {
+            "companyNews": {
+                "newsHeadline": "1st AGM & Decision to not declare a dividend [NEWCO]",
+                "newsBody": "Annual General Meeting of NEWCO\nFiscal Year: 2082-2083",
+                "addedDate": "2026-12-11T11:00:00",
+                "agmNotice": {
+                    "bookCloseDate": "2026-12-25",
+                    "cashDividend": 0.0,
+                    "bonusShare": 0.0,
+                },
+            }
+        },
+    )
+    assert agm_zero is not None
+    assert agm_zero["bonus_percent"] == 0.0
+    assert agm_zero["cash_percent"] == 0.0
+    assert agm_zero["book_close_date"] == "2026-12-25"
+    assert agm_zero["status"] == "agm_notice"
+
+    news_zero = parse_company_news_item(
+        "ECL",
+        "Everest Colour Ltd.",
+        {
+            "companyNews": {
+                "newsHeadline": "Board Meeting Decision [ECL]",
+                "newsBody": "Approved 0% dividend for Fiscal Year: 2082-2083.",
+                "addedDate": "2026-11-19T18:53:17.76",
+            }
+        },
+    )
+    assert news_zero is not None
+    assert news_zero["fiscal_year"] == "2082-2083"
+    assert news_zero["bonus_percent"] == 0.0
+    assert news_zero["cash_percent"] == 0.0
+
+    # Positive labeled rates inside AGM body when agmNotice defaults to 0.0 must extract real rates, not 0%
+    agm_positive_body = parse_agm_notice(
+        "NEWCO",
+        "New Hydro Limited",
+        {
+            "companyNews": {
+                "newsHeadline": "2nd AGM Notice [NEWCO]",
+                "newsBody": (
+                    "Annual General Meeting of NEWCO\nFiscal Year: 2082-2083\n"
+                    "Bonus Shares: 10.0%\nCash Dividend: 0.5263%"
+                ),
+                "addedDate": "2026-12-11T11:00:00",
+                "agmNotice": {"bonusShare": 0.0, "cashDividend": 0.0},
+            }
+        },
+    )
+    assert agm_positive_body is not None
+    assert agm_positive_body["bonus_percent"] == 10.0
+    assert agm_positive_body["cash_percent"] == 0.5263
+
+    # Unrelated "per share" news with no book-close/AGM/dividend gate stays skipped
+    ipo_news = parse_company_news_item(
+        "NEWCO",
+        "New Hydro Limited",
+        {
+            "companyNews": {
+                "newsHeadline": "Lock-in Period Expiry [NEWCO]",
+                "newsBody": "Shares were issued at Rs 100 per share.",
+                "addedDate": "2026-12-11T11:00:00",
+            }
+        },
+    )
+    assert ipo_news is None
+
+    # "10.0% cash" does not false-trigger 0% check, and unclaimed 0/0 notice in dividend endpoint is ignored
+    assert (
+        parse_company_news_item(
+            "NEWCO",
+            "New Hydro Limited",
+            {
+                "companyNews": {
+                    "newsHeadline": "Notice [NEWCO]",
+                    "newsBody": "Previously distributed 10.0% cash dividend.",
+                    "addedDate": "2026-12-11T11:00:00",
+                }
+            },
+        )
+        is None
+    )
+    assert (
+        parse_dividend_notice(
+            "MPFL",
+            "Manjushree Finance Limited",
+            {
+                "companyNews": {
+                    "newsHeadline": "Notice on Unclaimed Dividend [MPFL]",
+                    "newsBody": "Collect unclaimed dividend.",
+                    "addedDate": "2026-12-10T10:00:00",
+                    "dividendsNotice": {"bonusShare": 0.0, "cashDividend": 0.0},
+                }
+            },
+        )
+        is None
+    )
+
+
+def test_merge_zero_percent_with_prior_right_and_cross_year_fyless_separation():
+    # Right-only arrives first, then 0% dividend in same FY -> keep both distinct
+    merged_right_then_zero = merge_announcements(
+        [
+            {
+                "symbol": "ECL",
+                "company_name": "Everest Colour Ltd.",
+                "fiscal_year": "2082-2083",
+                "bonus_percent": 0.0,
+                "cash_percent": 0.0,
+                "right_percent": 50.0,
+                "book_close_date": "2026-12-20",
+                "announcement_date": "2026-12-01",
+                "status": "proposed",
+                "status_label": "Proposed",
+                "source_kind": "disclosure",
+            }
+        ],
+        [
+            {
+                "symbol": "ECL",
+                "company_name": "Everest Colour Ltd.",
+                "fiscal_year": "2082-2083",
+                "bonus_percent": 0.0,
+                "cash_percent": 0.0,
+                "right_percent": 0.0,
+                "book_close_date": None,
+                "announcement_date": "2026-12-05",
+                "status": "proposed",
+                "status_label": "Proposed",
+                "source_kind": "dividend",
+            }
+        ],
+    )
+    assert len(merged_right_then_zero) == 2
+    assert any(r["right_percent"] == 50.0 for r in merged_right_then_zero)
+    assert any(r["right_percent"] == 0.0 for r in merged_right_then_zero)
+
+    # FY-less 0% announcement from > 120 days later must not collapse into last year's 0% row
+    merged_cycles = merge_announcements(
+        [
+            {
+                "symbol": "BNL",
+                "company_name": "Bottlers Nepal (Balaju) Limited",
+                "fiscal_year": "2081-2082",
+                "bonus_percent": 0.0,
+                "cash_percent": 0.0,
+                "right_percent": 0.0,
+                "announcement_date": "2025-11-26",
+                "status": "proposed",
+                "status_label": "Proposed",
+                "source_kind": "dividend",
+            }
+        ],
+        [
+            {
+                "symbol": "BNL",
+                "company_name": "Bottlers Nepal (Balaju) Limited",
+                "fiscal_year": None,
+                "bonus_percent": 0.0,
+                "cash_percent": 0.0,
+                "right_percent": 0.0,
+                "announcement_date": "2026-12-11",
+                "status": "proposed",
+                "status_label": "Proposed",
+                "source_kind": "company_news",
+            }
+        ],
+    )
+    assert len(merged_cycles) == 2
+    assert merged_cycles[0]["announcement_date"] == "2026-12-11"
+    assert merged_cycles[1]["announcement_date"] == "2025-11-26"

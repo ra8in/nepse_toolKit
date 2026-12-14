@@ -50,8 +50,14 @@ _PER_SHARE_RE = re.compile(
     re.IGNORECASE,
 )
 _ZERO_DIVIDEND_TEXT_RE = re.compile(
-    r"\b(?:dividend\s+declaration|no\s+dividend|nil\s+dividend|zero\s+dividend|"
-    r"not\s+(?:to\s+)?(?:declare|propose|distribute)\s+(?:any\s+)?dividend)\b",
+    r"\b(?:"
+    r"dividend\s+declaration|"
+    r"(?:no|nil|zero)\s+(?:(?:cash|bonus)\s+)?(?:dividends?|bonus(?:\s+shares?)?)|"
+    r"not\s+(?:to\s+)?(?:recommend(?:ing)?|declar(?:e|ing)|propos(?:e|ing)|distribut(?:e|ing)|giv(?:e|ing))\s+"
+    r"(?:(?:any|the|a)\s+)?(?:(?:cash|bonus)\s+)?dividends?|"
+    r"dividends?\s+not\s+(?:recommended|declared|proposed|distributed|given)|"
+    r"(?<![\d.])0+(?:\.0+)?\s*%\s*(?:(?:cash|bonus)\s+)?(?:dividends?|bonus(?:\s+shares?)?|cash)"
+    r")\b",
     re.IGNORECASE,
 )
 _NON_DECLARATION_DIVIDEND_RE = re.compile(
@@ -312,6 +318,39 @@ def _is_explicit_zero_dividend_disclosure(
     return bool(bonus_m or cash_m or _ZERO_DIVIDEND_TEXT_RE.search(combined))
 
 
+def _extract_notice_rates(
+    headline: str,
+    body: str,
+    bonus: float = 0.0,
+    cash: float = 0.0,
+    right: float = 0.0,
+) -> tuple[float, float, float, bool, bool]:
+    """Extract dividend/right rates and report whether text matches explicit dividend wording."""
+    combined = f"{headline}\n{body}"
+    bonus_m = _BONUS_RE.search(body)
+    cash_m = _CASH_RE.search(body)
+    right_m = _RIGHT_RE.search(body)
+
+    if bonus == 0.0 and bonus_m:
+        bonus = _to_float(bonus_m.group(1))
+    if cash == 0.0 and cash_m:
+        cash = _to_float(cash_m.group(1))
+    if right == 0.0 and right_m:
+        right = _to_float(right_m.group(1))
+
+    cash_is_per_share = False
+    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
+    elif cash == 0.0 and _PER_SHARE_RE.search(combined):
+        _, cash_ps, _, is_ps = _extract_amounts_from_text(combined)
+        if is_ps:
+            cash = cash_ps
+            cash_is_per_share = True
+
+    is_dividend_text = _is_explicit_zero_dividend_disclosure(combined, bonus_m, cash_m)
+    return bonus, cash, right, cash_is_per_share, is_dividend_text
+
+
 def _enrich_timing_and_ltp(
     item: dict[str, Any], ltp_map: dict[str, float] | None = None
 ) -> dict[str, Any]:
@@ -355,28 +394,14 @@ def parse_disclosure_item(
     if not symbol or not _ALPHA_SYMBOL_RE.match(symbol):
         return None
 
-    bonus_m = _BONUS_RE.search(body)
-    cash_m = _CASH_RE.search(body)
-    right_m = _RIGHT_RE.search(body)
     bc_m = _BOOK_CLOSE_RE.search(body)
     fy = _extract_fy(headline, body)
 
-    bonus = _to_float(bonus_m.group(1)) if bonus_m else 0.0
-    cash = _to_float(cash_m.group(1)) if cash_m else 0.0
-    right = _to_float(right_m.group(1)) if right_m else 0.0
-    cash_is_per_share = False
-
-    if bonus == 0.0 and cash == 0.0 and right == 0.0:
-        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(combined)
-    elif cash == 0.0 and _PER_SHARE_RE.search(combined):
-        _, cash_ps, _, is_ps = _extract_amounts_from_text(combined)
-        if is_ps:
-            cash = cash_ps
-            cash_is_per_share = True
-
-    if bonus == 0.0 and cash == 0.0 and right == 0.0:
-        if not _is_explicit_zero_dividend_disclosure(combined, bonus_m, cash_m):
-            return None
+    bonus, cash, right, cash_is_per_share, is_dividend_text = _extract_notice_rates(
+        headline, body
+    )
+    if bonus == 0.0 and cash == 0.0 and right == 0.0 and not is_dividend_text:
+        return None
 
     ann_date, ann_time = _split_datetime(item.get("addedDate"))
     book_close_date = parse_and_validate_book_close(
@@ -426,13 +451,14 @@ def parse_dividend_notice(
     bonus = _to_float(dn.get("bonusShare"))
     cash = _to_float(dn.get("cashDividend"))
     right = _to_float(dn.get("rightShare"))
-    cash_is_per_share = False
-
+    bonus, cash, right, cash_is_per_share, is_dividend_text = _extract_notice_rates(
+        headline, body, bonus, cash, right
+    )
     if bonus == 0.0 and cash == 0.0 and right == 0.0:
-        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
-    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+        if _NON_DECLARATION_DIVIDEND_RE.search(f"{headline}\n{body}"):
+            return None
         has_explicit_zero_dn = dn.get("bonusShare") is not None or dn.get("cashDividend") is not None
-        if not has_explicit_zero_dn:
+        if not (has_explicit_zero_dn or is_dividend_text):
             return None
 
     fy_obj = dn.get("financialYear") or {}
@@ -483,15 +509,10 @@ def parse_agm_notice(
     bonus = _to_float(agm.get("bonusShare"))
     cash = _to_float(agm.get("cashDividend"))
     right = _to_float(agm.get("rightShare"))
-    cash_is_per_share = False
-
-    if right == 0.0:
-        right_m = _RIGHT_RE.search(body)
-        if right_m:
-            right = _to_float(right_m.group(1))
-    if bonus == 0.0 and cash == 0.0 and right == 0.0:
-        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
-    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+    bonus, cash, right, cash_is_per_share, is_dividend_text = _extract_notice_rates(
+        headline, body, bonus, cash, right
+    )
+    if bonus == 0.0 and cash == 0.0 and right == 0.0 and not is_dividend_text:
         return None
 
     ann_date, ann_time = _split_datetime(cn.get("addedDate"))
@@ -536,7 +557,14 @@ def parse_company_news_item(
     bc = cn.get("bookCloseNotice") or {}
     agm = cn.get("agmNotice") or {}
 
-    if not bc and not agm and not _BC_OR_AGM_HEADLINE_RE.search(headline):
+    if (
+        not bc
+        and not agm
+        and not _BC_OR_AGM_HEADLINE_RE.search(headline)
+        and not _is_explicit_zero_dividend_disclosure(
+            f"{headline}\n{body}", _BONUS_RE.search(body), _CASH_RE.search(body)
+        )
+    ):
         return None
 
     ann_date, ann_time = _split_datetime(cn.get("addedDate"))
@@ -546,11 +574,10 @@ def parse_company_news_item(
     bonus = _to_float(bc.get("bonusShare") or agm.get("bonusShare"))
     cash = _to_float(bc.get("cashDividend") or agm.get("cashDividend"))
     right = _to_float(bc.get("rightShare") or agm.get("rightShare"))
-    cash_is_per_share = False
-
-    if bonus == 0.0 and cash == 0.0 and right == 0.0:
-        bonus, cash, right, cash_is_per_share = _extract_amounts_from_text(f"{headline} {body}")
-    if bonus == 0.0 and cash == 0.0 and right == 0.0:
+    bonus, cash, right, cash_is_per_share, is_dividend_text = _extract_notice_rates(
+        headline, body, bonus, cash, right
+    )
+    if bonus == 0.0 and cash == 0.0 and right == 0.0 and not is_dividend_text:
         return None
 
     fy = _extract_fy(headline, body)
@@ -630,6 +657,27 @@ def _record_key(item: dict[str, Any]) -> str:
     )
 
 
+def _pct_tuple(item: dict[str, Any]) -> tuple[float, float, float]:
+    """Return canonical (bonus, cash, right) percentages for matching."""
+    return (
+        _to_float(item.get("bonus_percent")),
+        _to_float(item.get("cash_percent")),
+        _to_float(item.get("right_percent")),
+    )
+
+
+def _dates_within_cycle(
+    date_a: str | None, date_b: str | None, max_days: int = 120
+) -> bool:
+    """Return True if dates belong to one announcement cycle or either date is absent."""
+    if not date_a or not date_b:
+        return True
+    try:
+        return abs((date.fromisoformat(date_a) - date.fromisoformat(date_b)).days) <= max_days
+    except ValueError:
+        return True
+
+
 def _find_matching_key(
     merged: dict[str, dict[str, Any]], item: dict[str, Any]
 ) -> str:
@@ -649,38 +697,35 @@ def _find_matching_key(
             and _to_float(item.get("cash_percent")) == 0
         )
         if prev_is_right_only != new_is_right_only:
-            return f"{exact}:right" if new_is_right_only else exact
+            if new_is_right_only:
+                return f"{exact}:right"
+
+            # Keep the dividend at the canonical key when it arrives after a
+            # right-only record for the same fiscal year.
+            merged[f"{exact}:right"] = merged.pop(exact)
+            return exact
         return exact
 
     symbol = str(item.get("symbol") or "").upper()
     fy = item.get("fiscal_year")
-    pcts = (
-        _to_float(item.get("bonus_percent")),
-        _to_float(item.get("cash_percent")),
-        _to_float(item.get("right_percent")),
-    )
+    pcts = _pct_tuple(item)
+    item_date = item.get("announcement_date")
 
     if not fy:
         for k, existing in merged.items():
             if existing.get("symbol") != symbol:
                 continue
-            ex_pcts = (
-                _to_float(existing.get("bonus_percent")),
-                _to_float(existing.get("cash_percent")),
-                _to_float(existing.get("right_percent")),
-            )
-            if ex_pcts == pcts:
+            if _pct_tuple(existing) == pcts and _dates_within_cycle(
+                existing.get("announcement_date"), item_date
+            ):
                 return k
     else:
         for k, existing in list(merged.items()):
             if existing.get("symbol") != symbol or existing.get("fiscal_year"):
                 continue
-            ex_pcts = (
-                _to_float(existing.get("bonus_percent")),
-                _to_float(existing.get("cash_percent")),
-                _to_float(existing.get("right_percent")),
-            )
-            if ex_pcts == pcts:
+            if _pct_tuple(existing) == pcts and _dates_within_cycle(
+                existing.get("announcement_date"), item_date
+            ):
                 merged[exact] = merged.pop(k)
                 merged[exact]["fiscal_year"] = fy
                 return exact
