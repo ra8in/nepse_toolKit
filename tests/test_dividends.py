@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import time
 import pytest
 from fastapi.testclient import TestClient
@@ -1199,3 +1200,153 @@ def test_merge_zero_percent_with_prior_right_and_cross_year_fyless_separation():
     assert len(merged_cycles) == 2
     assert merged_cycles[0]["announcement_date"] == "2026-12-11"
     assert merged_cycles[1]["announcement_date"] == "2025-11-26"
+
+
+def test_dividends_cache_headers_and_cooldown_until(isolated_dividend_service, monkeypatch):
+    _, fetcher, _ = isolated_dividend_service
+    monkeypatch.setenv("CRON_SECRET", "super-secret-token-123")
+
+    # Successful list load is CDN-cached and has no active cooldown_until.
+    get_ok = client.get("/api/dividends")
+    assert get_ok.status_code == 200
+    assert get_ok.headers["cache-control"] == index_mod.ANNOUNCEMENTS_CACHE_CONTROL
+    assert get_ok.json()["cooldown_until"] is None
+
+    # Reload endpoints and errors are always no-store.
+    reload_bad_body = client.post("/api/dividends/reload", json={"unexpected": 1})
+    assert reload_bad_body.status_code == 422
+    assert reload_bad_body.headers["cache-control"] == "no-store"
+
+    reload_bad_symbol = client.post("/api/dividends/reload", json={"symbol": "BAD-1"})
+    assert reload_bad_symbol.status_code == 404
+    assert reload_bad_symbol.headers["cache-control"] == "no-store"
+
+    reload_slash = client.post("/api/dividends/reload/", json={}, follow_redirects=False)
+    assert reload_slash.status_code in (307, 405)
+    assert reload_slash.headers["cache-control"] == "no-store"
+
+    fetcher.should_fail = True
+    reload_fail = client.post("/api/dividends/reload", json={})
+    assert reload_fail.status_code == 502
+    assert reload_fail.headers["cache-control"] == "no-store"
+
+    # Wait: failed reload reserved the cooldown slot, so the next reload returns 429 no-store.
+    reload_429 = client.post("/api/dividends/reload", json={})
+    assert reload_429.status_code == 429
+    assert reload_429.headers["cache-control"] == "no-store"
+
+    # GET /api/dividends exposes an absolute cooldown_until timestamp matching the remaining window.
+    during_cooldown = client.get("/api/dividends")
+    assert during_cooldown.status_code == 200
+    assert during_cooldown.headers["cache-control"] == index_mod.ANNOUNCEMENTS_CACHE_CONTROL
+    cooldown_body = during_cooldown.json()
+    assert cooldown_body["cooldown_until"] is not None
+    parsed_until = datetime.fromisoformat(cooldown_body["cooldown_until"])
+    assert parsed_until.tzinfo is not None
+    remaining_from_ts = (parsed_until - datetime.now(timezone.utc)).total_seconds()
+    assert abs(remaining_from_ts - cooldown_body["cooldown_remaining_seconds"]) <= 5
+
+    # Cron endpoint is always no-store for unauthorized, failed, and successful requests.
+    cron_unauth = client.post("/api/dividends/cron")
+    assert cron_unauth.status_code == 401
+    assert cron_unauth.headers["cache-control"] == "no-store"
+
+    cron_slash = client.post("/api/dividends/cron/", follow_redirects=False)
+    assert cron_slash.status_code in (307, 401, 405)
+    assert cron_slash.headers["cache-control"] == "no-store"
+
+    cron_fail = client.post(
+        "/api/dividends/cron",
+        headers={"Authorization": "Bearer super-secret-token-123"},
+    )
+    assert cron_fail.status_code == 502
+    assert cron_fail.headers["cache-control"] == "no-store"
+
+    fetcher.should_fail = False
+    cron_ok = client.post(
+        "/api/dividends/cron",
+        headers={"Authorization": "Bearer super-secret-token-123"},
+    )
+    assert cron_ok.status_code == 200
+    assert cron_ok.headers["cache-control"] == "no-store"
+
+    # DB unavailability and unhandled errors are never cached.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    assert client.get("/api/dividends").headers["cache-control"] == "no-store"
+    assert client.post("/api/dividends/reload", json={}).headers["cache-control"] == "no-store"
+    assert (
+        client.post(
+            "/api/dividends/cron",
+            headers={"Authorization": "Bearer super-secret-token-123"},
+        ).headers["cache-control"]
+        == "no-store"
+    )
+
+    no_raise_client = TestClient(index_mod.app, raise_server_exceptions=False)
+
+    async def boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(index_mod.dividend_service, "get_saved_dividends", boom)
+    err_500 = no_raise_client.get("/api/dividends")
+    assert err_500.status_code == 500
+    assert err_500.headers["cache-control"] == "no-store"
+
+
+def test_company_profile_endpoint_and_cache_headers(isolated_dividend_service, monkeypatch):
+    _, fetcher, state = isolated_dividend_service
+    cached_store = DividendStore(cache_ttl_seconds=60)
+    service = DividendService(
+        store=cached_store,
+        fetcher=fetcher,
+        cooldown_seconds=180,
+    )
+    monkeypatch.setattr(index_mod, "dividend_service", service)
+
+    # Warm the 60s in-memory snapshot with OLDCO only.
+    assert client.get("/api/dividends").status_code == 200
+
+    # Simulate another instance writing a fresh NABIL announcement to Neon.
+    state["snapshot"]["items"].append(
+        {
+            "symbol": "NABIL",
+            "company_name": "Nabil Bank Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 10.0,
+            "cash_percent": 5.0,
+            "right_percent": 0.0,
+            "announcement_date": "2026-12-12",
+            "status": "proposed",
+            "status_label": "Proposed",
+            "source_kind": "disclosure",
+        }
+    )
+
+    # Company endpoint must bypass the stale in-memory snapshot so fresh data is CDN-cached.
+    res = client.get("/api/company/nabil")
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == index_mod.COMPANY_PROFILE_CACHE_CONTROL
+    body = res.json()
+    assert body["last_updated"] == "2026-12-08T04:15:00+00:00"
+    assert len(body["items"]) == 1
+    assert body["items"][0]["symbol"] == "NABIL"
+    assert "source_kind" not in body["items"][0]
+    assert "source" not in body
+
+    # Empty valid symbol uses a shorter cache so newly synced stocks appear quickly.
+    empty = client.get("/api/company/UNLISTED")
+    assert empty.status_code == 200
+    assert empty.json()["items"] == []
+    assert empty.headers["cache-control"] == index_mod.COMPANY_EMPTY_CACHE_CONTROL
+
+    # Invalid symbol and DB errors are never cached.
+    invalid = client.get("/api/company/BAD-1")
+    assert invalid.status_code == 404
+    assert invalid.headers["cache-control"] == "no-store"
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    unavailable = client.get("/api/company/NABIL")
+    assert unavailable.status_code == 503
+    assert unavailable.headers["cache-control"] == "no-store"

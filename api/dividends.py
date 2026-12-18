@@ -1375,12 +1375,21 @@ class DividendService:
     async def get_saved_dividends(self) -> dict[str, Any]:
         """Return saved dividend data without touching NEPSE."""
         data = await self.store.load()
+        cooldown_remaining = await self._get_cooldown_remaining()
+        cooldown_until = (
+            (datetime.now(timezone.utc) + timedelta(seconds=cooldown_remaining))
+            .replace(microsecond=0)
+            .isoformat()
+            if cooldown_remaining > 0
+            else None
+        )
         return {
             "last_updated": data.get("last_updated"),
             "reloaded_at": None,
             "source": data.get("source", "neon"),
             "cooldown_seconds": self.cooldown_seconds,
-            "cooldown_remaining_seconds": await self._get_cooldown_remaining(),
+            "cooldown_remaining_seconds": cooldown_remaining,
+            "cooldown_until": cooldown_until,
             "total_companies": data.get("total_companies", 0),
             "items": data.get("items", []),
         }

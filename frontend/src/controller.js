@@ -1145,6 +1145,24 @@ export function createToolkitController({ navigate }) {
     }
   }
 
+  function applyServerCooldown(data) {
+    const maxSeconds = Number(data?.cooldown_seconds) || 0;
+    if (data?.cooldown_until) {
+      const targetMs = Date.parse(data.cooldown_until);
+      if (Number.isFinite(targetMs)) {
+        let remainingSeconds = Math.ceil((targetMs - Date.now()) / 1000);
+        if (maxSeconds > 0) {
+          remainingSeconds = Math.min(remainingSeconds, maxSeconds);
+        }
+        startCooldown(remainingSeconds > 0 ? remainingSeconds : 0);
+        return;
+      }
+    }
+    if (data?.cooldown_remaining_seconds > 0) {
+      startCooldown(data.cooldown_remaining_seconds);
+    }
+  }
+
   function statusTagClass(status) {
     if (status === "approved") return "approved";
     if (status === "agm_notice") return "agm";
@@ -1748,9 +1766,7 @@ export function createToolkitController({ navigate }) {
         errBanner.hidden = true;
         errBanner.textContent = "";
       }
-      if (data?.cooldown_remaining_seconds > 0) {
-        startCooldown(data.cooldown_remaining_seconds);
-      }
+      applyServerCooldown(data);
       renderDividendsList();
     } catch {
       state.dividends.loadError = true;

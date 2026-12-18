@@ -27,8 +27,11 @@ A responsive **React** and **FastAPI** web application for Nepal Stock Exchange 
 - `POST /api/dividend` - Dividend tax and unit calculation.
 - `POST /api/averaging` - Multi-lot WACC calculation.
 - `GET /api/dividends` - Returns saved NEPSE announcements from Neon (`DATABASE_URL` is required).
+- `GET /api/company/:symbol` - Returns saved announcement history for one company.
 - `POST /api/dividends/reload` - Cooldown-protected live NEPSE fetch (`{"symbol": "..."}` optional).
 - `GET|POST /api/dividends/cron` - Scheduled full/batch NEPSE sync protected by `Authorization: Bearer <CRON_SECRET>`.
+
+Successful announcement-list responses use Vercel's shared CDN cache for 60 seconds and may be served stale for up to 5 minutes while refreshing. Company history with saved records uses a 1-hour cache and may be served stale for up to 1 day; empty symbol lookups use a 60-second cache so newly synced companies appear quickly. Errors and update endpoints are marked `no-store`. After a manual update, the announcements page uses the fresh list returned by the POST response immediately.
 
 > **Disclaimer:** Calculations are estimates based on standard NEPSE, SEBON, and CDSC fee rules and are not investment or tax advice. Corporate announcements are sourced from NEPSE for personal, non-commercial informational use.
 

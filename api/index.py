@@ -55,6 +55,15 @@ app = FastAPI(
 
 logger = logging.getLogger("nepse.api")
 dividend_service = DividendService()
+ANNOUNCEMENTS_CACHE_CONTROL = (
+    "public, max-age=0, s-maxage=60, stale-while-revalidate=300"
+)
+COMPANY_PROFILE_CACHE_CONTROL = (
+    "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400"
+)
+COMPANY_EMPTY_CACHE_CONTROL = (
+    "public, max-age=0, s-maxage=60, stale-while-revalidate=60"
+)
 
 
 def _public_dividend_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -141,6 +150,15 @@ async def unexpected_exception_handler(request: Request, exc: Exception) -> JSON
     )
 
 
+@app.middleware("http")
+async def prevent_caching_update_responses(request: Request, call_next) -> Response:
+    """Never cache manual or scheduled update results, including framework errors."""
+    response = await call_next(request)
+    if request.url.path.rstrip("/") in {"/api/dividends/reload", "/api/dividends/cron"}:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def verify_cron_secret(authorization: str | None = Header(default=None)) -> None:
     """Protect scheduled update endpoint so visitors cannot trigger it."""
     secret = os.environ.get("CRON_SECRET", "").strip()
@@ -193,12 +211,53 @@ async def get_saved_dividends() -> JSONResponse:
         return JSONResponse(
             status_code=200,
             content=_public_dividend_payload(data),
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": ANNOUNCEMENTS_CACHE_CONTROL},
         )
     except DatabaseUnavailableError:
         return JSONResponse(
             status_code=503,
             content={"message": "Announcements are temporarily unavailable. Please try again later."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.get("/api/company/{symbol}")
+async def get_company_profile(symbol: str) -> JSONResponse:
+    """Return one company's saved announcement history with a longer CDN cache."""
+    if not symbol.isascii() or not symbol.isalpha():
+        return JSONResponse(
+            status_code=404,
+            content={
+                "message": "Enter a valid stock symbol using letters only (for example, NABIL)."
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    try:
+        # Bypass the short in-memory snapshot so a CDN miss never freezes stale rows for an hour.
+        data = await dividend_service.store.load(bypass_cache=True)
+        clean_symbol = symbol.upper()
+        items = [
+            item
+            for item in data.get("items", [])
+            if str(item.get("symbol") or "").upper() == clean_symbol
+        ]
+        payload = {
+            "last_updated": data.get("last_updated"),
+            "items": items,
+        }
+        cache_control = (
+            COMPANY_PROFILE_CACHE_CONTROL if items else COMPANY_EMPTY_CACHE_CONTROL
+        )
+        return JSONResponse(
+            status_code=200,
+            content=_public_dividend_payload(payload),
+            headers={"Cache-Control": cache_control},
+        )
+    except DatabaseUnavailableError:
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Company history is temporarily unavailable. Please try again later."},
             headers={"Cache-Control": "no-store"},
         )
 

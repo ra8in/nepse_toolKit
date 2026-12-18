@@ -9,7 +9,7 @@ import {
   isRightOnlyRow,
 } from "../dividendFormat.js";
 
-function useSavedAnnouncements() {
+function useCompanyAnnouncements(symbol) {
   const [result, setResult] = useState({
     items: [],
     loading: true,
@@ -19,8 +19,9 @@ function useSavedAnnouncements() {
 
   useEffect(() => {
     const controller = new AbortController();
+    setResult({ items: [], loading: true, error: "", lastUpdated: null });
 
-    fetch("/api/dividends", { signal: controller.signal })
+    fetch(`/api/company/${encodeURIComponent(symbol)}`, { signal: controller.signal })
       .then(async (response) => {
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
@@ -47,7 +48,7 @@ function useSavedAnnouncements() {
       });
 
     return () => controller.abort();
-  }, []);
+  }, [symbol]);
 
   return result;
 }
@@ -281,7 +282,7 @@ function RowMenu({ menuState, onClose }) {
 
 export function CompanyPage({ symbol }) {
   const normalizedSymbol = String(symbol || "").toUpperCase();
-  const { items, loading, error, lastUpdated } = useSavedAnnouncements();
+  const { items, loading, error, lastUpdated } = useCompanyAnnouncements(normalizedSymbol);
   const [filterType, setFilterType] = useState("all");
   const [openMenu, setOpenMenu] = useState(null);
 
