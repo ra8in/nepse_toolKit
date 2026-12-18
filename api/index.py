@@ -56,7 +56,7 @@ app = FastAPI(
 logger = logging.getLogger("nepse.api")
 dividend_service = DividendService()
 ANNOUNCEMENTS_CACHE_CONTROL = (
-    "public, max-age=0, s-maxage=60, stale-while-revalidate=300"
+    "public, max-age=60, s-maxage=900, stale-while-revalidate=86400"
 )
 COMPANY_PROFILE_CACHE_CONTROL = (
     "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400"

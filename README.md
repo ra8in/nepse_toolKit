@@ -1,73 +1,105 @@
 # NEPSE Toolkit
 
-A responsive **React** and **FastAPI** web application for Nepal Stock Exchange (NEPSE) trade calculations and corporate announcement tracking. The React migration keeps the existing visual design and interaction patterns.
+An open-source, fast web app for tracking **Nepal Stock Exchange (NEPSE)** dividend and right-share announcements alongside everyday NEPSE trade calculators.
 
-## Pages & Routes
+Announcements are synced into PostgreSQL and served with HTTP caching and client-side filtering, so visitors get fast page loads without hitting NEPSE or the database on every request.
 
-- **Home (`/`)** - Overview and direct navigation into announcements and calculators.
-- **Announcements (`/announcements`)** - NEPSE Dividend and Right Share tracker:
-  - Filter by **Dividend** (`Bonus`, `Cash`, `Total`) or **Right** (`Right Share %`), plus symbol/company search.
-  - Sort and filter **Book Close** dates (`Sort`, `Soon` upcoming soonest-first, `All Open` not yet closed).
-  - Paginated (50 entries per page) with FY badges, status tags (`Proposed`, `AGM Notice`, `Approved`), and live LTP display.
-  - Per-row three-dot action menu (`⋮`) to pre-fill **Calculate Dividend**, **Adjust Bonus Price**, or **Adjust Right Price**.
-  - Cooldown-protected **Check Updates** (`180s` cooldown, recent announcements or single symbol lookup) that merges and saves live NEPSE records into storage.
-- **Company profile (`/company/:symbol`)** - Current saved LTP, corporate-action history with announcement date/time and book-close details, and a `⋮` menu for prefilled calculators.
-- **Calculators (`/calculator`)**:
-  - **Buy / Sell (`/calculator`)** - Net payable/receivable, NEPSE tiered broker commission slabs (`0.36%` down to `0.24%`, min Rs 10), `0.015%` SEBON fee, `Rs 25` CDSC DP charge, Individual/Institutional CGT (`5%`, `3.75%`, `10%`), and exact break-even sell price.
-  - **Price Adjustment (`/calculator/adjustment`)** - Separate **Bonus Share** and **Right Share** post-book-close price adjustments.
-  - **Dividend (`/calculator/dividend`)** - Bonus units, gross cash dividend, 5% tax on bonus & cash shares, and net receivable or tax shortfall payable.
-  - **Share Averaging (`/calculator/averaging`)** - Dynamic multi-lot WACC calculator supporting secondary buy lots and par-value bonus/right/IPO lots.
+## Highlights
 
-## API Endpoints
+- **Fast announcement feed** — Browse saved dividend and right-share disclosures instantly with client-side search, filtering, sorting, and pagination (50 rows on desktop, 10 on mobile).
+- **Accurate notice parsing** — Handles bonus, cash (including per-share cash payouts), right shares, and explicit 0% dividend declarations. Converts Bikram Sambat (BS) book-close dates to AD and computes the last NEPSE trading day (Sun–Thu).
+- **Smart filtering & sorting** — Filter by **Dividend** or **Right**, announcement date (**Today** / **This Week** in Nepal time), or symbol/company name, and sort by upcoming or open **Book Close** dates.
+- **Company history pages** — Dedicated `/company/:symbol` pages with latest LTP, face value, status tags, and saved corporate-action history.
+- **Calculator handoff** — Open **Calculate Dividend**, **Adjust Bonus Price**, or **Adjust Right Price** pre-filled straight from any row's action menu (`⋮`), including the company's synced face value.
+- **Controlled live refreshes** — Visitors can trigger cooldown-protected **Check Updates** (`180s` shared cooldown, global feed or single symbol), while scheduled batch syncs keep records and face values up to date.
 
-- `GET /api/health` - Service health check.
-- `GET /api/rates` - Current NEPSE broker slabs, fees, and CGT rules.
-- `POST /api/buy-sell` - Buy/Sell trade calculation.
-- `POST /api/adjustment` - Bonus or Right price adjustment calculation.
-- `POST /api/dividend` - Dividend tax and unit calculation.
-- `POST /api/averaging` - Multi-lot WACC calculation.
-- `GET /api/dividends` - Returns saved NEPSE announcements from Neon (`DATABASE_URL` is required).
-- `GET /api/company/:symbol` - Returns saved announcement history for one company.
-- `POST /api/dividends/reload` - Cooldown-protected live NEPSE fetch (`{"symbol": "..."}` optional).
-- `GET|POST /api/dividends/cron` - Scheduled full/batch NEPSE sync protected by `Authorization: Bearer <CRON_SECRET>`.
+## Pages & Features
 
-Successful announcement-list responses use Vercel's shared CDN cache for 60 seconds and may be served stale for up to 5 minutes while refreshing. Company history with saved records uses a 1-hour cache and may be served stale for up to 1 day; empty symbol lookups use a 60-second cache so newly synced companies appear quickly. Errors and update endpoints are marked `no-store`. After a manual update, the announcements page uses the fresh list returned by the POST response immediately.
+- **Home (`/`)** — Overview and quick links to announcements and calculators.
+- **Announcements (`/announcements`)** — Dividend & right-share tracker with FY badges, status tags (`Proposed`, `AGM Notice`, `Approved`), book-close countdowns, LTP, date filters, and **Check Updates**.
+- **Company Profile (`/company/:symbol`)** — Saved LTP, face value, full stored dividend/right history, and calculator shortcuts.
+- **Calculators (`/calculator`)**
+  - **Buy / Sell (`/calculator`)** — Net payable/receivable, tiered broker commission (`0.36%` down to `0.24%`, min Rs 10), `0.015%` SEBON fee, `Rs 25` CDSC DP charge, CGT (`5%`, `3.75%`, `10%`), and exact break-even sell price.
+  - **Price Adjustment (`/calculator/adjustment`)** — Post-book-close adjustment for **Bonus** and **Right** shares.
+  - **Dividend (`/calculator/dividend`)** — Bonus units, gross cash dividend, 5% dividend tax on bonus & cash shares, and net cash or tax shortfall payable.
+  - **Share Averaging (`/calculator/averaging`)** — Multi-lot WACC calculator across secondary buy lots and par-value bonus, right, and IPO lots.
 
-> **Disclaimer:** Calculations are estimates based on standard NEPSE, SEBON, and CDSC fee rules and are not investment or tax advice. Corporate announcements are sourced from NEPSE for personal, non-commercial informational use.
+## How It Stays Fast
 
-## Production Configuration (Vercel)
+- **PostgreSQL as source of truth** — Public reads serve saved rows instead of calling NEPSE live.
+- **Client-side filtering** — Search, tab switches, date filters, and sorting run in the browser so cached API responses aren't fragmented into extra cache keys.
+- **HTTP cache headers** — Read endpoints send `s-maxage` and `stale-while-revalidate` headers suitable for any shared CDN (`15m` / `1d` SWR with `60s` browser cache for `/api/dividends`, `1h` / `1d` SWR for saved company histories, `60s` for empty symbol lookups). Errors and update endpoints always send `Cache-Control: no-store`.
+- **Fresh UI after updates** — When a user clicks **Check Updates**, the page renders immediately from the uncached `POST` response, and cooldown timers use absolute timestamps (`cooldown_until`) so cached list responses don't show stale countdowns.
 
-1. Create a **Neon** PostgreSQL project—either via **Vercel Marketplace** (Dashboard → Project → **Storage** / **Integrations** → **Neon Postgres**, or `vercel install neon`), or directly in the [Neon Console](https://console.neon.tech). Keep its region close to the Vercel Function region; if Vercel uses `iad1`, pick `aws-us-east-1`.
-2. Install the backend requirements into `.venv` and apply the schema from a local checkout. Set `DATABASE_URL` in your ignored local `.env` file, or pull it from Vercel with `vercel env pull .env.local`:
+## Tech Stack
 
-   ```bash
-   uv pip install --python .venv/bin/python -r requirements.txt
-   .venv/bin/python -m api.db migrate
-   .venv/bin/python -m api.db sync
-   ```
+- **Frontend:** React 19, Vite, React Router
+- **Backend:** FastAPI, Pydantic, Uvicorn
+- **Database:** PostgreSQL (`psycopg` 3)
+- **NEPSE data:** `nepse-data-api`, `nepalify` (BS → AD date conversion)
 
-   Run `python -m api.db sync` for a full NEPSE backfill. It also fills each company's face value from NEPSE's `security.faceValue` (falling back to `paidUpCapital / stockListedShares` if missing); scheduled updates refresh this data in rotating batches and pick up newly listed companies. Existing Neon records remain in the database; the bundled JSON snapshot is no longer used.
+## API Overview
 
-3. If you added Neon manually instead of via Vercel Marketplace, copy the **pooled** connection string from Neon’s **Connect** dialog (its hostname contains `-pooler`), add it as `DATABASE_URL` in Vercel **Project Settings → Environment Variables** for **Production**, and redeploy so new functions pick it up. (Vercel Marketplace Neon injects `DATABASE_URL` and `DATABASE_URL_UNPOOLED` automatically; migrations prefer `DATABASE_URL_UNPOOLED` when available.)
-4. Set `CRON_SECRET` in Vercel Environment Variables to authorize `/api/dividends/cron`.
-5. `vercel.json` configures twice-daily Vercel Schedules (`15 4 * * *` and `15 12 * * *` UTC) targeting `POST /api/dividends/cron`.
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/health` | Service liveness check |
+| `GET` | `/api/rates` | Current NEPSE commission slabs, fees, and CGT rules |
+| `POST` | `/api/buy-sell` | Buy/Sell trade calculation |
+| `POST` | `/api/adjustment` | Bonus or Right price adjustment calculation |
+| `POST` | `/api/dividend` | Dividend tax and bonus unit calculation |
+| `POST` | `/api/averaging` | Multi-lot WACC calculation |
+| `GET` | `/api/dividends` | Saved announcements from PostgreSQL (CDN-cached `15m`, `1d` SWR) |
+| `GET` | `/api/company/:symbol` | Saved history for one company (`1h` cached, `60s` if empty) |
+| `POST` | `/api/dividends/reload` | Cooldown-protected live NEPSE update (`{"symbol": "..."}` optional, `no-store`) |
+| `GET\|POST` | `/api/dividends/cron` | Batch NEPSE sync protected by `Authorization: Bearer <CRON_SECRET>` (`no-store`) |
 
-Keep connection URLs out of git and chat. Dividend reads and writes require Neon; the app does not fall back to Blob, local files, or a bundled snapshot. API requests and responses still use JSON, and NEPSE's upstream endpoints also return JSON.
+## Quick Start
 
-## Local Development & Tests
+### Prerequisites
 
-Install the backend and frontend dependencies:
+- Python `3.10+`
+- Node.js `20.19+` or `22.12+`
+- A PostgreSQL database (local Postgres, Neon, Supabase, etc.)
+
+### 1. Clone and install dependencies
 
 ```bash
+git clone https://github.com/ra8in/nepse_toolKit.git
+cd nepse_toolKit
+
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+
 npm --prefix frontend install
 ```
 
-Run the API and frontend in separate terminals:
+### 2. Configure environment
 
-The API loads `.env.local` or `.env` for local development. Set `DATABASE_URL` there to enable dividend reads and writes.
+Copy the example file and set `DATABASE_URL` (`.env` is ignored by git):
+
+```bash
+cp .env.example .env
+```
+
+`CRON_SECRET` is optional for local development — it is only needed if you want to trigger scheduled syncs on `/api/dividends/cron`. The API loads `.env.local` and `.env` automatically in local development.
+
+### 3. Initialize and sync the database
+
+```bash
+.venv/bin/python -m api.db migrate
+.venv/bin/python -m api.db sync
+```
+
+`sync` fetches recent disclosures and backfills active equity companies in rotating batches, including each company's face value (from NEPSE's `security.faceValue`, falling back to `paidUpCapital / stockListedShares`). Useful options:
+
+- `--batch-size 50` — Companies checked per batch (default: `50`)
+- `--batches N` — Limit how many batches run (default: one full pass)
+- `--migrate` — Apply schema migrations before syncing
+
+### 4. Run locally
+
+Start the FastAPI backend and Vite frontend in separate terminals:
 
 ```bash
 .venv/bin/uvicorn api.index:app --reload --reload-dir api
@@ -77,10 +109,63 @@ The API loads `.env.local` or `.env` for local development. Set `DATABASE_URL` t
 npm --prefix frontend run dev
 ```
 
-Open the Vite URL printed in the frontend terminal. Its `/api/*` requests are proxied to FastAPI on port `8000`. The database schema includes company profile, director, and financial-report tables; their data sync and profile API are still future work.
+Open the local URL printed by Vite. Requests to `/api/*` are proxied to FastAPI on port `8000`.
 
-Run tests with:
+### 5. Run tests
 
 ```bash
 .venv/bin/pytest -v
 ```
+
+To create a production frontend bundle:
+
+```bash
+npm --prefix frontend run build
+```
+
+## Self-Hosting & Scheduled Syncs
+
+Any host that can run a FastAPI backend, serve the static `frontend/dist` build, and connect to PostgreSQL can run NEPSE Toolkit:
+
+1. Set `DATABASE_URL` (and `DATABASE_URL_UNPOOLED` if your provider separates direct migration URLs) and `CRON_SECRET`.
+2. Run `python -m api.db migrate` and an initial `python -m api.db sync`.
+3. Schedule a periodic `POST /api/dividends/cron` request with `Authorization: Bearer <CRON_SECRET>` to keep announcements and face values fresh.
+
+A ready-to-use `vercel.json` is included if you prefer deploying on Vercel (it schedules `/api/dividends/cron` twice daily at `04:15` and `12:15` UTC). Keep database URLs and secrets out of git.
+
+## Project Structure
+
+```text
+api/
+  index.py        FastAPI app, routes, error handling, and cache headers
+  dividends.py    NEPSE fetcher, notice parser, merge logic, and cooldown service
+  calculator.py   NEPSE fee, tax, adjustment, dividend, and WACC calculators
+  db.py           PostgreSQL persistence and migrate/sync CLI
+  schema.sql      Database schema
+frontend/
+  src/            React app, routes, controller, styles, and CompanyPage
+tests/            Pytest suite for calculators, database sync, parsing, and caching
+```
+
+## Contributing
+
+Issues and pull requests are welcome! Feel free to report parsing edge cases (especially unusual NEPSE notice wording), UI improvements, or calculator bugs.
+
+Before opening a PR, please run:
+
+```bash
+.venv/bin/pytest -v
+npm --prefix frontend run build
+```
+
+## Data Credit
+
+Corporate announcement and market data comes from **NEPSE** through [`nepse-data-api`](https://pypi.org/project/nepse-data-api/), for non-commercial, educational use.
+
+## Disclaimer
+
+Calculations are estimates only, not financial, investment, or tax advice. Broker commissions, regulatory fees, and tax rates may be out of date — verify against current NEPSE, SEBON, and CDSC rules before making any financial decision.
+
+## License
+
+Released under the [MIT License](LICENSE).
