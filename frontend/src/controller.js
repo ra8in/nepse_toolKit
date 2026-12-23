@@ -13,6 +13,8 @@ export function createToolkitController({ navigate }) {
   const TAB_KEYS = ["buysell", "adjustment", "dividend", "averaging"];
   const DIVIDENDS_DESKTOP_PAGE_SIZE = 50;
   const DIVIDENDS_MOBILE_PAGE_SIZE = 10;
+  const RELOAD_SNAPSHOT_STORAGE_KEY = "nepse_dividends_reload_snapshot_v1";
+  const RELOAD_SNAPSHOT_TTL_MS = 10 * 60 * 1000;
 
   const state = {
     page: "home",
@@ -1163,6 +1165,60 @@ export function createToolkitController({ navigate }) {
     }
   }
 
+  function saveReloadSnapshot() {
+    try {
+      const payload = {
+        items: state.dividends.items,
+        lastUpdated: state.dividends.lastUpdated,
+        reloadedAt: state.dividends.reloadedAt,
+        cooldownUntilMs: state.dividends.cooldownUntilMs,
+        savedAtMs: Date.now(),
+      };
+      window.sessionStorage?.setItem(RELOAD_SNAPSHOT_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage errors (private mode / quota)
+    }
+  }
+
+  function clearReloadSnapshot() {
+    try {
+      window.sessionStorage?.removeItem(RELOAD_SNAPSHOT_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function readFreshReloadSnapshot() {
+    try {
+      const raw = window.sessionStorage?.getItem(RELOAD_SNAPSHOT_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        !Array.isArray(parsed.items) ||
+        !Number.isFinite(parsed.savedAtMs) ||
+        Date.now() - parsed.savedAtMs > RELOAD_SNAPSHOT_TTL_MS
+      ) {
+        clearReloadSnapshot();
+        return null;
+      }
+      return parsed;
+    } catch {
+      clearReloadSnapshot();
+      return null;
+    }
+  }
+
+  function isIsoTimestampNewer(candidateIso, baselineIso) {
+    if (!candidateIso) return false;
+    const candidateMs = Date.parse(candidateIso);
+    if (!Number.isFinite(candidateMs)) return false;
+    if (!baselineIso) return true;
+    const baselineMs = Date.parse(baselineIso);
+    if (!Number.isFinite(baselineMs)) return true;
+    return candidateMs > baselineMs;
+  }
+
   function statusTagClass(status) {
     if (status === "approved") return "approved";
     if (status === "agm_notice") return "agm";
@@ -1758,8 +1814,19 @@ export function createToolkitController({ navigate }) {
       if (!res.ok) {
         throw new Error("Announcements are temporarily unavailable. Please try again later.");
       }
-      state.dividends.items = Array.isArray(data?.items) ? data.items : [];
-      state.dividends.lastUpdated = data?.last_updated || null;
+      const serverItems = Array.isArray(data?.items) ? data.items : [];
+      const serverLastUpdated = data?.last_updated || null;
+      const cachedReload = readFreshReloadSnapshot();
+
+      if (cachedReload && isIsoTimestampNewer(cachedReload.lastUpdated, serverLastUpdated)) {
+        state.dividends.items = cachedReload.items;
+        state.dividends.lastUpdated = cachedReload.lastUpdated;
+        state.dividends.reloadedAt = cachedReload.reloadedAt || null;
+      } else {
+        if (cachedReload) clearReloadSnapshot();
+        state.dividends.items = serverItems;
+        state.dividends.lastUpdated = serverLastUpdated;
+      }
       state.dividends.loadError = false;
       state.dividends.page = 1;
       if (errBanner) {
@@ -1767,6 +1834,14 @@ export function createToolkitController({ navigate }) {
         errBanner.textContent = "";
       }
       applyServerCooldown(data);
+      if (
+        cachedReload &&
+        Number.isFinite(cachedReload.cooldownUntilMs) &&
+        cachedReload.cooldownUntilMs > state.dividends.cooldownUntilMs
+      ) {
+        const rem = Math.ceil((cachedReload.cooldownUntilMs - Date.now()) / 1000);
+        if (rem > 0) startCooldown(rem);
+      }
       renderDividendsList();
     } catch {
       state.dividends.loadError = true;
@@ -1826,6 +1901,7 @@ export function createToolkitController({ navigate }) {
       if (data.cooldown_remaining_seconds > 0) {
         startCooldown(data.cooldown_remaining_seconds);
       }
+      saveReloadSnapshot();
 
       if (symbol) {
         state.dividends.search = symbol;

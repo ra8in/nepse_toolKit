@@ -28,8 +28,8 @@ Announcements are synced into PostgreSQL and served with HTTP caching and client
 
 - **PostgreSQL as source of truth** — Public reads serve saved rows instead of calling NEPSE live.
 - **Client-side filtering** — Search, tab switches, date filters, and sorting run in the browser so cached API responses aren't fragmented into extra cache keys.
-- **HTTP cache headers** — Read endpoints send `s-maxage` and `stale-while-revalidate` headers suitable for any shared CDN (`15m` / `1d` SWR with `60s` browser cache for `/api/dividends`, `1h` / `1d` SWR for saved company histories, `60s` for empty symbol lookups). Errors and update endpoints always send `Cache-Control: no-store`.
-- **Fresh UI after updates** — When a user clicks **Check Updates**, the page renders immediately from the uncached `POST` response, and cooldown timers use absolute timestamps (`cooldown_until`) so cached list responses don't show stale countdowns.
+- **HTTP cache headers & tag purging** — Read endpoints send `s-maxage`, `stale-while-revalidate`, and `Vercel-Cache-Tag` headers (`60s` / `2m` SWR for `/api/dividends` and `5m` / `15m` SWR for company histories by default; longer `15m` / `1d` SWR and `1h` / `1d` SWR when optional Vercel cache-tag purging is configured via `VERCEL_TOKEN` + `VERCEL_PROJECT_ID`). Errors and update endpoints always send `Cache-Control: no-store`.
+- **Fresh UI after updates** — Clicking **Check Updates** saves new disclosures, company profiles, and updated LTPs to PostgreSQL immediately, updates the open page from the uncached `POST` response (and keeps it across quick reloads via `sessionStorage`), purges CDN cache tags if configured, and uses `cooldown_until` timestamps so cached reads don't show stale countdowns.
 
 ## Tech Stack
 
@@ -48,8 +48,8 @@ Announcements are synced into PostgreSQL and served with HTTP caching and client
 | `POST` | `/api/adjustment` | Bonus or Right price adjustment calculation |
 | `POST` | `/api/dividend` | Dividend tax and bonus unit calculation |
 | `POST` | `/api/averaging` | Multi-lot WACC calculation |
-| `GET` | `/api/dividends` | Saved announcements from PostgreSQL (CDN-cached `15m`, `1d` SWR) |
-| `GET` | `/api/company/:symbol` | Saved history for one company (`1h` cached, `60s` if empty) |
+| `GET` | `/api/dividends` | Saved announcements from PostgreSQL (CDN-cached `60s`, or `15m` with purge) |
+| `GET` | `/api/company/:symbol` | Saved history for one company (`5m` cached, or `1h` with purge; `60s` if empty) |
 | `POST` | `/api/dividends/reload` | Cooldown-protected live NEPSE update (`{"symbol": "..."}` optional, `no-store`) |
 | `GET\|POST` | `/api/dividends/cron` | Batch NEPSE sync protected by `Authorization: Bearer <CRON_SECRET>` (`no-store`) |
 
@@ -128,8 +128,9 @@ npm --prefix frontend run build
 Any host that can run a FastAPI backend, serve the static `frontend/dist` build, and connect to PostgreSQL can run NEPSE Toolkit:
 
 1. Set `DATABASE_URL` (and `DATABASE_URL_UNPOOLED` if your provider separates direct migration URLs) and `CRON_SECRET`.
-2. Run `python -m api.db migrate` and an initial `python -m api.db sync`.
-3. Schedule a periodic `POST /api/dividends/cron` request with `Authorization: Bearer <CRON_SECRET>` to keep announcements and face values fresh.
+2. Optionally set `VERCEL_TOKEN` (plus `VERCEL_PROJECT_ID` / `VERCEL_TEAM_ID` if not auto-exposed) if deploying on Vercel and you want **Check Updates** and scheduled syncs to purge CDN cache tags and warm the fresh snapshot immediately.
+3. Run `python -m api.db migrate` and an initial `python -m api.db sync`.
+4. Schedule a periodic `POST /api/dividends/cron` request with `Authorization: Bearer <CRON_SECRET>` to keep announcements and face values fresh.
 
 A ready-to-use `vercel.json` is included if you prefer deploying on Vercel (it schedules `/api/dividends/cron` twice daily at `04:15` and `12:15` UTC). Keep database URLs and secrets out of git.
 

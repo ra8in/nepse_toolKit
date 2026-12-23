@@ -1205,11 +1205,14 @@ def test_merge_zero_percent_with_prior_right_and_cross_year_fyless_separation():
 def test_dividends_cache_headers_and_cooldown_until(isolated_dividend_service, monkeypatch):
     _, fetcher, _ = isolated_dividend_service
     monkeypatch.setenv("CRON_SECRET", "super-secret-token-123")
+    monkeypatch.delenv("VERCEL_TOKEN", raising=False)
+    monkeypatch.delenv("VERCEL_PROJECT_ID", raising=False)
 
-    # Successful list load is CDN-cached and has no active cooldown_until.
+    # Successful list load is CDN-cached with cache tag and has no active cooldown_until.
     get_ok = client.get("/api/dividends")
     assert get_ok.status_code == 200
     assert get_ok.headers["cache-control"] == index_mod.ANNOUNCEMENTS_CACHE_CONTROL
+    assert get_ok.headers["vercel-cache-tag"] == "dividends"
     assert get_ok.json()["cooldown_until"] is None
 
     # Reload endpoints and errors are always no-store.
@@ -1296,6 +1299,8 @@ def test_dividends_cache_headers_and_cooldown_until(isolated_dividend_service, m
 
 def test_company_profile_endpoint_and_cache_headers(isolated_dividend_service, monkeypatch):
     _, fetcher, state = isolated_dividend_service
+    monkeypatch.delenv("VERCEL_TOKEN", raising=False)
+    monkeypatch.delenv("VERCEL_PROJECT_ID", raising=False)
     cached_store = DividendStore(cache_ttl_seconds=60)
     service = DividendService(
         store=cached_store,
@@ -1323,10 +1328,15 @@ def test_company_profile_endpoint_and_cache_headers(isolated_dividend_service, m
         }
     )
 
-    # Company endpoint must bypass the stale in-memory snapshot so fresh data is CDN-cached.
+    # Both /api/dividends and /api/company/{symbol} must bypass stale in-memory snapshots.
+    list_after = client.get("/api/dividends")
+    assert list_after.status_code == 200
+    assert any(item["symbol"] == "NABIL" for item in list_after.json()["items"])
+
     res = client.get("/api/company/nabil")
     assert res.status_code == 200
     assert res.headers["cache-control"] == index_mod.COMPANY_PROFILE_CACHE_CONTROL
+    assert res.headers["vercel-cache-tag"] == "companies, company-NABIL"
     body = res.json()
     assert body["last_updated"] == "2026-12-08T04:15:00+00:00"
     assert len(body["items"]) == 1
@@ -1339,6 +1349,7 @@ def test_company_profile_endpoint_and_cache_headers(isolated_dividend_service, m
     assert empty.status_code == 200
     assert empty.json()["items"] == []
     assert empty.headers["cache-control"] == index_mod.COMPANY_EMPTY_CACHE_CONTROL
+    assert empty.headers["vercel-cache-tag"] == "companies, company-UNLISTED"
 
     # Invalid symbol and DB errors are never cached.
     invalid = client.get("/api/company/BAD-1")
@@ -1350,3 +1361,148 @@ def test_company_profile_endpoint_and_cache_headers(isolated_dividend_service, m
     unavailable = client.get("/api/company/NABIL")
     assert unavailable.status_code == 503
     assert unavailable.headers["cache-control"] == "no-store"
+
+
+def test_reload_saves_when_only_ltp_changes(isolated_dividend_service, monkeypatch):
+    _, fetcher, state = isolated_dividend_service
+
+    async def disclosures_ltp_only():
+        fetcher.calls += 1
+        return [], {}, {}, ["OLDCO"], {}, {"OLDCO": 910.0}, [], 255
+
+    monkeypatch.setattr(fetcher, "fetch_disclosures", disclosures_ltp_only)
+    res = client.post("/api/dividends/reload", json={})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["saved"] is True
+    assert body["items"][0]["ltp"] == 910.0
+    assert state["snapshot"]["items"][0]["ltp"] == 910.0
+    assert len(state["save_calls"]) == 1
+
+    # Repeating with unchanged LTP and no fresh disclosures skips DB save.
+    state["reload_at"] = None
+    second = client.post("/api/dividends/reload", json={})
+    assert second.status_code == 200
+    assert second.json()["saved"] is False
+    assert len(state["save_calls"]) == 1
+
+
+def test_vercel_cache_tag_purge_and_snapshot_warmup(isolated_dividend_service, monkeypatch):
+    _, fetcher, state = isolated_dividend_service
+    monkeypatch.setenv("CRON_SECRET", "super-secret-token-123")
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    monkeypatch.setenv("VERCEL_TOKEN", "test-vercel-token")
+    monkeypatch.setenv("VERCEL_PROJECT_ID", "prj_test_123")
+    monkeypatch.setenv("VERCEL_TEAM_ID", "team_test_456")
+
+    # Long purge-backed Cache-Control applies when Vercel purge credentials are configured.
+    div_res = client.get("/api/dividends")
+    assert div_res.status_code == 200
+    assert div_res.headers["cache-control"] == index_mod.ANNOUNCEMENTS_PURGE_CACHE_CONTROL
+    assert div_res.headers["vercel-cache-tag"] == "dividends"
+
+    comp_res = client.get("/api/company/oldco")
+    assert comp_res.status_code == 200
+    assert comp_res.headers["cache-control"] == index_mod.COMPANY_PROFILE_PURGE_CACHE_CONTROL
+    assert comp_res.headers["vercel-cache-tag"] == "companies, company-OLDCO"
+
+    calls = []
+    fail_purge = {"value": False}
+
+    class FakeResp:
+        def __init__(self, status: int = 200) -> None:
+            self.status = status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def text(self) -> str:
+            return "ok"
+
+        async def read(self) -> bytes:
+            return b"{}"
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def post(self, url, **kwargs):
+            calls.append(("POST", url, kwargs))
+            if fail_purge["value"]:
+                raise RuntimeError("Vercel API down")
+            return FakeResp(200)
+
+        def get(self, url, **kwargs):
+            calls.append(("GET", url, kwargs))
+            return FakeResp(200)
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(index_mod.aiohttp, "ClientSession", FakeSession)
+    monkeypatch.setattr(index_mod.asyncio, "sleep", no_sleep)
+
+    # Global reload purges dividends + companies and warms the public production snapshot.
+    reload_global = client.post(
+        "/api/dividends/reload",
+        json={},
+        headers={"host": "nepse.example.com", "x-forwarded-proto": "https"},
+    )
+    assert reload_global.status_code == 200
+    assert len(calls) == 2
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == "https://api.vercel.com/v1/edge-cache/dangerously-delete-by-tags"
+    assert calls[0][2]["params"] == {
+        "projectIdOrName": "prj_test_123",
+        "teamId": "team_test_456",
+    }
+    assert calls[0][2]["json"] == {
+        "tags": ["dividends", "companies"],
+        "target": "production",
+    }
+    assert calls[1][0] == "GET"
+    assert calls[1][1] == "https://nepse.example.com/api/dividends"
+
+    # Single-symbol reload purges dividends + that specific company's tag.
+    calls.clear()
+    state["reload_at"] = None
+    reload_sym = client.post(
+        "/api/dividends/reload",
+        json={"symbol": "SHL"},
+        headers={"host": "nepse.example.com", "x-forwarded-proto": "https"},
+    )
+    assert reload_sym.status_code == 200
+    assert calls[0][2]["json"]["tags"] == ["dividends", "company-SHL"]
+    assert calls[1][1] == "https://nepse.example.com/api/dividends"
+
+    # Cron purges and warms too.
+    calls.clear()
+    cron_ok = client.post(
+        "/api/dividends/cron",
+        headers={
+            "Authorization": "Bearer super-secret-token-123",
+            "host": "nepse.example.com",
+            "x-forwarded-proto": "https",
+        },
+    )
+    assert cron_ok.status_code == 200
+    assert calls[0][2]["json"]["tags"] == ["dividends", "companies"]
+    assert calls[1][1] == "https://nepse.example.com/api/dividends"
+
+    # Edge cache API errors never fail a successful DB reload.
+    calls.clear()
+    state["reload_at"] = None
+    fail_purge["value"] = True
+    reload_purge_error = client.post("/api/dividends/reload", json={})
+    assert reload_purge_error.status_code == 200
+    assert reload_purge_error.json()["saved"] is True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -9,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -56,14 +58,127 @@ app = FastAPI(
 logger = logging.getLogger("nepse.api")
 dividend_service = DividendService()
 ANNOUNCEMENTS_CACHE_CONTROL = (
-    "public, max-age=60, s-maxage=900, stale-while-revalidate=86400"
+    "public, max-age=0, s-maxage=60, stale-while-revalidate=120"
+)
+ANNOUNCEMENTS_PURGE_CACHE_CONTROL = (
+    "public, max-age=0, s-maxage=900, stale-while-revalidate=86400"
 )
 COMPANY_PROFILE_CACHE_CONTROL = (
+    "public, max-age=0, s-maxage=300, stale-while-revalidate=900"
+)
+COMPANY_PROFILE_PURGE_CACHE_CONTROL = (
     "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400"
 )
 COMPANY_EMPTY_CACHE_CONTROL = (
     "public, max-age=0, s-maxage=60, stale-while-revalidate=60"
 )
+
+
+def _vercel_purge_config() -> tuple[str, str, str | None, str | None] | None:
+    """Return Vercel Edge Cache purge credentials when both token and project are set."""
+    token = os.environ.get("VERCEL_TOKEN", "").strip()
+    project = (
+        os.environ.get("VERCEL_PROJECT_ID", "").strip()
+        or os.environ.get("VERCEL_PROJECT_NAME", "").strip()
+    )
+    if not token or not project:
+        return None
+    team_id = os.environ.get("VERCEL_TEAM_ID", "").strip() or None
+    vercel_env = os.environ.get("VERCEL_ENV", "").strip().lower()
+    target = vercel_env if vercel_env in {"production", "preview"} else None
+    return token, project, team_id, target
+
+
+def get_announcements_cache_control() -> str:
+    """Use longer CDN TTLs when on-demand tag purge is configured; short TTLs otherwise."""
+    return (
+        ANNOUNCEMENTS_PURGE_CACHE_CONTROL
+        if _vercel_purge_config() is not None
+        else ANNOUNCEMENTS_CACHE_CONTROL
+    )
+
+
+def get_company_profile_cache_control(has_items: bool) -> str:
+    """Return CDN cache policy for a company history response."""
+    if not has_items:
+        return COMPANY_EMPTY_CACHE_CONTROL
+    return (
+        COMPANY_PROFILE_PURGE_CACHE_CONTROL
+        if _vercel_purge_config() is not None
+        else COMPANY_PROFILE_CACHE_CONTROL
+    )
+
+
+def _public_origin_from_request(request: Request) -> str | None:
+    """Resolve the public HTTPS origin on Vercel production deployments for cache warming."""
+    if not os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV") != "production":
+        return None
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or ""
+    ).split(",", 1)[0].strip()
+    if not host or "/" in host or "@" in host or " " in host:
+        return None
+    proto = (
+        request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    ).split(",", 1)[0].strip().lower()
+    if proto not in {"http", "https"}:
+        proto = "https"
+    return f"{proto}://{host}"
+
+
+async def _refresh_edge_cache_and_snapshot(
+    tags: list[str], *, public_origin: str | None = None
+) -> bool:
+    """Purge Vercel CDN cache tags after DB writes and optionally warm the announcements snapshot."""
+    config = _vercel_purge_config()
+    if config is None or not tags:
+        return False
+
+    token, project, team_id, target = config
+    params: dict[str, str] = {"projectIdOrName": project}
+    if team_id:
+        params["teamId"] = team_id
+    body: dict[str, Any] = {"tags": tags}
+    if target:
+        body["target"] = target
+
+    purged = False
+    timeout = aiohttp.ClientTimeout(total=3.0)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.vercel.com/v1/edge-cache/dangerously-delete-by-tags",
+                params=params,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                json=body,
+            ) as resp:
+                if 200 <= resp.status < 300:
+                    purged = True
+                else:
+                    text = await resp.text()
+                    logger.warning(
+                        "Vercel edge cache purge returned %s: %s",
+                        resp.status,
+                        text[:200],
+                    )
+
+            if purged and public_origin and "dividends" in tags:
+                # Wait briefly for ~300ms global tag propagation, then warm the fresh snapshot.
+                await asyncio.sleep(0.35)
+                try:
+                    async with session.get(f"{public_origin}/api/dividends") as warm_resp:
+                        await warm_resp.read()
+                except Exception:
+                    logger.debug("Warm-up fetch after cache purge failed", exc_info=True)
+    except Exception:
+        logger.warning("Failed to purge Vercel edge cache tags %s", tags, exc_info=True)
+
+    return purged
 
 
 def _public_dividend_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -211,7 +326,10 @@ async def get_saved_dividends() -> JSONResponse:
         return JSONResponse(
             status_code=200,
             content=_public_dividend_payload(data),
-            headers={"Cache-Control": ANNOUNCEMENTS_CACHE_CONTROL},
+            headers={
+                "Cache-Control": get_announcements_cache_control(),
+                "Vercel-Cache-Tag": "dividends",
+            },
         )
     except DatabaseUnavailableError:
         return JSONResponse(
@@ -246,13 +364,13 @@ async def get_company_profile(symbol: str) -> JSONResponse:
             "last_updated": data.get("last_updated"),
             "items": items,
         }
-        cache_control = (
-            COMPANY_PROFILE_CACHE_CONTROL if items else COMPANY_EMPTY_CACHE_CONTROL
-        )
         return JSONResponse(
             status_code=200,
             content=_public_dividend_payload(payload),
-            headers={"Cache-Control": cache_control},
+            headers={
+                "Cache-Control": get_company_profile_cache_control(bool(items)),
+                "Vercel-Cache-Tag": f"companies, company-{clean_symbol}",
+            },
         )
     except DatabaseUnavailableError:
         return JSONResponse(
@@ -264,12 +382,24 @@ async def get_company_profile(symbol: str) -> JSONResponse:
 
 @app.post("/api/dividends/reload")
 async def post_reload_dividends(
+    request: Request,
     payload: ReloadDividendsRequest | None = None,
 ) -> JSONResponse:
     """Reload live NEPSE announcements (or one symbol) with cooldown and save merged results."""
     symbol = payload.symbol if payload else None
     try:
         data = await dividend_service.reload_live(symbol=symbol)
+        if data.get("saved"):
+            reloaded_symbol = data.get("reloaded_symbol")
+            tags = (
+                ["dividends", f"company-{reloaded_symbol}"]
+                if reloaded_symbol
+                else ["dividends", "companies"]
+            )
+            await _refresh_edge_cache_and_snapshot(
+                tags,
+                public_origin=_public_origin_from_request(request),
+            )
         return JSONResponse(
             status_code=200,
             content=_public_dividend_payload(data),
@@ -311,10 +441,14 @@ async def post_reload_dividends(
     methods=["GET", "POST"],
     dependencies=[Depends(verify_cron_secret)],
 )
-async def run_dividends_cron() -> JSONResponse:
+async def run_dividends_cron(request: Request) -> JSONResponse:
     """Scheduled update: fetch latest NEPSE disclosures and persist them in Neon."""
     try:
         result = await dividend_service.run_scheduled_update()
+        await _refresh_edge_cache_and_snapshot(
+            ["dividends", "companies"],
+            public_origin=_public_origin_from_request(request),
+        )
         return JSONResponse(status_code=200, content=_public_dividend_payload(result))
     except DatabaseUnavailableError:
         return JSONResponse(

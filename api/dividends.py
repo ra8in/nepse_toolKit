@@ -1338,6 +1338,22 @@ def _attach_profile_face_values(
             item["face_value"] = fv
 
 
+def _ltp_by_symbol(items: list[dict[str, Any]]) -> dict[str, float]:
+    """Extract normalized symbol -> LTP map from announcement items."""
+    prices: dict[str, float] = {}
+    for item in items:
+        sym = str(item.get("symbol") or "").strip().upper()
+        ltp = item.get("ltp")
+        if sym and ltp is not None:
+            try:
+                val = round(float(ltp), 2)
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                prices[sym] = val
+    return prices
+
+
 class ReloadCooldownError(Exception):
     """Raised when live NEPSE reload is requested before cooldown expires."""
 
@@ -1374,7 +1390,7 @@ class DividendService:
 
     async def get_saved_dividends(self) -> dict[str, Any]:
         """Return saved dividend data without touching NEPSE."""
-        data = await self.store.load()
+        data = await self.store.load(bypass_cache=True)
         cooldown_remaining = await self._get_cooldown_remaining()
         cooldown_until = (
             (datetime.now(timezone.utc) + timedelta(seconds=cooldown_remaining))
@@ -1450,7 +1466,8 @@ class DividendService:
         source = saved.get("source", "neon")
         total_companies = saved.get("total_companies", 0)
         was_saved = False
-        if fresh or company_profiles:
+        ltps_changed = _ltp_by_symbol(merged) != _ltp_by_symbol(existing_items)
+        if fresh or company_profiles or ltps_changed:
             snapshot_payload = {
                 "last_updated": utc_now_iso(),
                 "batch_cursor": saved.get("batch_cursor", 0),
