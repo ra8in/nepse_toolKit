@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from typing import Any
 import aiohttp
 from nepalify import bs_to_ad
 from nepse_data_api import Nepse
+from api.cache import UpstashSnapshotCache
 from api.db import (
     _positive_decimal,
     database_configured,
@@ -73,6 +75,15 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _utc_future_iso(seconds: int) -> str:
+    """Return UTC ISO-8601 timestamp `seconds` in the future."""
+    return (
+        (datetime.now(timezone.utc) + timedelta(seconds=max(0, int(seconds))))
+        .replace(microsecond=0)
+        .isoformat()
+    )
 
 
 def _strip_html(raw: str | None) -> str:
@@ -858,10 +869,15 @@ class DatabaseUnavailableError(RuntimeError):
 
 
 class DividendStore:
-    """Persist and load announcements in Neon."""
+    """Persist and load announcements in Neon with optional Upstash Redis snapshot cache."""
 
-    def __init__(self, cache_ttl_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        cache_ttl_seconds: int = 60,
+        redis_cache: UpstashSnapshotCache | None = None,
+    ) -> None:
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.redis_cache = redis_cache or UpstashSnapshotCache()
         self._memory_snapshot: dict[str, Any] | None = None
         self._memory_expires_at: float = 0.0
 
@@ -869,14 +885,41 @@ class DividendStore:
         self._memory_snapshot = None
         self._memory_expires_at = 0.0
 
-    async def load(self, *, bypass_cache: bool = False) -> dict[str, Any]:
-        """Load saved announcements from Neon without calling NEPSE."""
+    @staticmethod
+    def _canonical_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "last_updated": payload.get("last_updated"),
+            "batch_cursor": int(payload.get("batch_cursor", 0)),
+            "total_companies": int(payload.get("total_companies", 0)),
+            "source": "neon",
+            "items": payload.get("items", []),
+        }
+
+    async def load(
+        self,
+        *,
+        bypass_cache: bool = False,
+        use_memory_cache: bool = True,
+    ) -> dict[str, Any]:
+        """Load saved announcements from Redis cache (when configured) or Neon."""
         if not database_configured():
             raise DatabaseUnavailableError("DATABASE_URL is required for dividend storage.")
 
+        use_redis = self.redis_cache.is_configured()
         now = time.monotonic()
-        if not bypass_cache and self._memory_snapshot is not None and now < self._memory_expires_at:
+        if (
+            not bypass_cache
+            and use_memory_cache
+            and not use_redis
+            and self._memory_snapshot is not None
+            and now < self._memory_expires_at
+        ):
             return self._memory_snapshot
+
+        if not bypass_cache and use_redis:
+            cached = await self.redis_cache.get_snapshot()
+            if cached is not None:
+                return cached
 
         try:
             data = await asyncio.to_thread(load_dividend_snapshot)
@@ -895,8 +938,11 @@ class DividendStore:
         else:
             data["source"] = "neon"
 
-        self._memory_snapshot = data
-        self._memory_expires_at = now + self.cache_ttl_seconds
+        if use_memory_cache:
+            self._memory_snapshot = data
+            self._memory_expires_at = now + self.cache_ttl_seconds
+        if use_redis:
+            await self.redis_cache.set_snapshot(self._canonical_snapshot(data))
         return data
 
     def _build_storage_payload(self, snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -915,7 +961,7 @@ class DividendStore:
     async def save(
         self, snapshot: dict[str, Any], *, update_cursor: bool = True
     ) -> dict[str, Any]:
-        """Persist an updated snapshot to Neon."""
+        """Persist an updated snapshot to Neon and refresh Upstash Redis."""
         if not database_configured():
             raise DatabaseUnavailableError("DATABASE_URL is required for dividend storage.")
 
@@ -937,8 +983,10 @@ class DividendStore:
                 "source": "neon",
             }
         )
-        # Invalidate cache so subsequent reads reflect canonical Neon merges/state.
+        # Invalidate memory cache and update Redis so every reader immediately sees new rows.
         self.invalidate_memory_cache()
+        if self.redis_cache.is_configured():
+            await self.redis_cache.set_snapshot(self._canonical_snapshot(payload))
         return payload
 
 
@@ -1388,17 +1436,49 @@ class DividendService:
             logger.exception("Failed to read the reload cooldown from Neon")
             raise DatabaseUnavailableError("Could not read the reload cooldown from Neon.") from exc
 
+    def _cooldown_from_until(self, cooldown_until_raw: str | None) -> tuple[int, str | None]:
+        if not cooldown_until_raw:
+            return 0, None
+        try:
+            target = datetime.fromisoformat(cooldown_until_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return 0, None
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        remaining = math.ceil((target - datetime.now(timezone.utc)).total_seconds())
+        remaining = min(self.cooldown_seconds, max(0, int(remaining)))
+        if remaining <= 0:
+            return 0, None
+        return remaining, target.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
     async def get_saved_dividends(self) -> dict[str, Any]:
-        """Return saved dividend data without touching NEPSE."""
-        data = await self.store.load(bypass_cache=True)
-        cooldown_remaining = await self._get_cooldown_remaining()
-        cooldown_until = (
-            (datetime.now(timezone.utc) + timedelta(seconds=cooldown_remaining))
-            .replace(microsecond=0)
-            .isoformat()
-            if cooldown_remaining > 0
-            else None
-        )
+        """Return saved dividend data without touching NEPSE (or Neon when Redis is warm)."""
+        if not database_configured():
+            raise DatabaseUnavailableError("DATABASE_URL is required for dividend storage.")
+
+        data: dict[str, Any] | None = None
+        cooldown_remaining = 0
+        cooldown_until: str | None = None
+
+        if self.store.redis_cache.is_configured():
+            cached, cooldown_raw = await self.store.redis_cache.get_snapshot_and_cooldown()
+            if cached is not None:
+                data = cached
+                cooldown_remaining, cooldown_until = self._cooldown_from_until(cooldown_raw)
+
+        if data is None:
+            data = await self.store.load(
+                bypass_cache=self.store.redis_cache.is_configured(),
+                use_memory_cache=False,
+            )
+            cooldown_remaining = await self._get_cooldown_remaining()
+            if cooldown_remaining > 0:
+                cooldown_until = _utc_future_iso(cooldown_remaining)
+                if self.store.redis_cache.is_configured():
+                    await self.store.redis_cache.set_cooldown(
+                        cooldown_until, cooldown_remaining
+                    )
+
         return {
             "last_updated": data.get("last_updated"),
             "reloaded_at": None,
@@ -1431,6 +1511,10 @@ class DividendService:
             raise DatabaseUnavailableError("Could not reserve the reload cooldown in Neon.") from exc
         if remaining > 0:
             raise ReloadCooldownError(remaining)
+
+        cooldown_until = _utc_future_iso(self.cooldown_seconds)
+        if self.store.redis_cache.is_configured():
+            await self.store.redis_cache.set_cooldown(cooldown_until, self.cooldown_seconds)
 
         saved = await self.store.load(bypass_cache=True)
         existing_items = saved.get("items", [])
@@ -1490,6 +1574,7 @@ class DividendService:
             "source": source,
             "cooldown_seconds": self.cooldown_seconds,
             "cooldown_remaining_seconds": self.cooldown_seconds,
+            "cooldown_until": cooldown_until,
             "total_companies": total_companies,
             "items": merged,
         }

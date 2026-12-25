@@ -26,16 +26,16 @@ Announcements are synced into PostgreSQL and served with HTTP caching and client
 
 ## How It Stays Fast
 
-- **PostgreSQL as source of truth** — Public reads serve saved rows instead of calling NEPSE live.
+- **PostgreSQL + optional Upstash Redis** — PostgreSQL is the source of truth; when `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` / `KV_REST_API_TOKEN`) are configured, public reads serve the JSON snapshot from Upstash Redis over HTTP without waking an idle database.
 - **Client-side filtering** — Search, tab switches, date filters, and sorting run in the browser so cached API responses aren't fragmented into extra cache keys.
-- **HTTP cache headers & tag purging** — Read endpoints send `s-maxage`, `stale-while-revalidate`, and `Vercel-Cache-Tag` headers (`60s` / `2m` SWR for `/api/dividends` and `5m` / `15m` SWR for company histories by default; longer `15m` / `1d` SWR and `1h` / `1d` SWR when optional Vercel cache-tag purging is configured via `VERCEL_TOKEN` + `VERCEL_PROJECT_ID`). Errors and update endpoints always send `Cache-Control: no-store`.
-- **Fresh UI after updates** — Clicking **Check Updates** saves new disclosures, company profiles, and updated LTPs to PostgreSQL immediately, updates the open page from the uncached `POST` response (and keeps it across quick reloads via `sessionStorage`), purges CDN cache tags if configured, and uses `cooldown_until` timestamps so cached reads don't show stale countdowns.
+- **Adaptive CDN caching & tag purging** — Without Redis, read endpoints use short CDN TTLs (`60s` / `2m` SWR for `/api/dividends`, `5m` / `15m` SWR for company histories). With Redis and no CDN purge token, reads return `no-store` so every new visitor immediately gets fresh Redis data right after an update. When `VERCEL_TOKEN` + `VERCEL_PROJECT_ID` are also set, longer CDN caching (`15m` / `1d` SWR and `1h` / `1d` SWR) is paired with automatic `Vercel-Cache-Tag` purging on updates.
+- **Fresh UI after updates** — Clicking **Check Updates** saves new disclosures, company profiles, and updated LTPs to PostgreSQL (and refreshes Upstash Redis) immediately, updates the open page from the uncached `POST` response (and keeps it across quick reloads via `sessionStorage`), purges CDN cache tags if configured, and uses `cooldown_until` timestamps so cached reads don't show stale countdowns.
 
 ## Tech Stack
 
 - **Frontend:** React 19, Vite, React Router
 - **Backend:** FastAPI, Pydantic, Uvicorn
-- **Database:** PostgreSQL (`psycopg` 3)
+- **Database & Cache:** PostgreSQL (`psycopg` 3), optional Upstash Redis (REST API)
 - **NEPSE data:** `nepse-data-api`, `nepalify` (BS → AD date conversion)
 
 ## API Overview
@@ -48,8 +48,8 @@ Announcements are synced into PostgreSQL and served with HTTP caching and client
 | `POST` | `/api/adjustment` | Bonus or Right price adjustment calculation |
 | `POST` | `/api/dividend` | Dividend tax and bonus unit calculation |
 | `POST` | `/api/averaging` | Multi-lot WACC calculation |
-| `GET` | `/api/dividends` | Saved announcements from PostgreSQL (CDN-cached `60s`, or `15m` with purge) |
-| `GET` | `/api/company/:symbol` | Saved history for one company (`5m` cached, or `1h` with purge; `60s` if empty) |
+| `GET` | `/api/dividends` | Saved announcements from PostgreSQL/Redis (`no-store` with Redis alone, or CDN-cached) |
+| `GET` | `/api/company/:symbol` | Saved history for one company (`no-store` with Redis alone, or CDN-cached) |
 | `POST` | `/api/dividends/reload` | Cooldown-protected live NEPSE update (`{"symbol": "..."}` optional, `no-store`) |
 | `GET\|POST` | `/api/dividends/cron` | Batch NEPSE sync protected by `Authorization: Bearer <CRON_SECRET>` (`no-store`) |
 
@@ -128,9 +128,10 @@ npm --prefix frontend run build
 Any host that can run a FastAPI backend, serve the static `frontend/dist` build, and connect to PostgreSQL can run NEPSE Toolkit:
 
 1. Set `DATABASE_URL` (and `DATABASE_URL_UNPOOLED` if your provider separates direct migration URLs) and `CRON_SECRET`.
-2. Optionally set `VERCEL_TOKEN` (plus `VERCEL_PROJECT_ID` / `VERCEL_TEAM_ID` if not auto-exposed) if deploying on Vercel and you want **Check Updates** and scheduled syncs to purge CDN cache tags and warm the fresh snapshot immediately.
-3. Run `python -m api.db migrate` and an initial `python -m api.db sync`.
-4. Schedule a periodic `POST /api/dividends/cron` request with `Authorization: Bearer <CRON_SECRET>` to keep announcements and face values fresh.
+2. Optionally add Upstash Redis (`UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN`, or `KV_REST_API_URL` + `KV_REST_API_TOKEN` from Vercel Marketplace) for fast cold-start reads without waking Postgres.
+3. Optionally set `VERCEL_TOKEN` (plus `VERCEL_PROJECT_ID` / `VERCEL_TEAM_ID` if not auto-exposed) if deploying on Vercel and you want long CDN caching with immediate cache-tag purging on **Check Updates** and scheduled syncs.
+4. Run `python -m api.db migrate` and an initial `python -m api.db sync`.
+5. Schedule a periodic `POST /api/dividends/cron` request with `Authorization: Bearer <CRON_SECRET>` to keep announcements and face values fresh.
 
 A ready-to-use `vercel.json` is included if you prefer deploying on Vercel (it schedules `/api/dividends/cron` twice daily at `04:15` and `12:15` UTC). Keep database URLs and secrets out of git.
 
@@ -139,6 +140,7 @@ A ready-to-use `vercel.json` is included if you prefer deploying on Vercel (it s
 ```text
 api/
   index.py        FastAPI app, routes, error handling, and cache headers
+  cache.py        Upstash Redis REST snapshot and cooldown cache helper
   dividends.py    NEPSE fetcher, notice parser, merge logic, and cooldown service
   calculator.py   NEPSE fee, tax, adjustment, dividend, and WACC calculators
   db.py           PostgreSQL persistence and migrate/sync CLI

@@ -390,6 +390,13 @@ def test_load_local_env_defaults_handles_quotes_and_comments(tmp_path, monkeypat
 @pytest.mark.anyio
 async def test_dividend_store_surfaces_neon_failures_without_file_fallback(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-pooler/neondb")
+    for env_key in (
+        "UPSTASH_REDIS_REST_URL",
+        "UPSTASH_REDIS_REST_TOKEN",
+        "KV_REST_API_URL",
+        "KV_REST_API_TOKEN",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setattr("api.dividends.load_dividend_snapshot", lambda: None)
     store = DividendStore(cache_ttl_seconds=60)
     empty = await store.load()

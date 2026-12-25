@@ -25,6 +25,7 @@ from api.db import load_local_env_defaults  # noqa: E402
 
 load_local_env_defaults()
 
+from api.cache import redis_configured  # noqa: E402
 from api.calculator import (  # noqa: E402
     AdjustmentRequest,
     AdjustmentResponse,
@@ -90,23 +91,27 @@ def _vercel_purge_config() -> tuple[str, str, str | None, str | None] | None:
 
 
 def get_announcements_cache_control() -> str:
-    """Use longer CDN TTLs when on-demand tag purge is configured; short TTLs otherwise."""
-    return (
-        ANNOUNCEMENTS_PURGE_CACHE_CONTROL
-        if _vercel_purge_config() is not None
-        else ANNOUNCEMENTS_CACHE_CONTROL
-    )
+    """Choose CDN cache policy based on purge and Redis configuration."""
+    if _vercel_purge_config() is not None:
+        return ANNOUNCEMENTS_PURGE_CACHE_CONTROL
+    if redis_configured():
+        return "no-store"
+    return ANNOUNCEMENTS_CACHE_CONTROL
 
 
 def get_company_profile_cache_control(has_items: bool) -> str:
     """Return CDN cache policy for a company history response."""
+    if _vercel_purge_config() is not None:
+        return (
+            COMPANY_PROFILE_PURGE_CACHE_CONTROL
+            if has_items
+            else COMPANY_EMPTY_CACHE_CONTROL
+        )
+    if redis_configured():
+        return "no-store"
     if not has_items:
         return COMPANY_EMPTY_CACHE_CONTROL
-    return (
-        COMPANY_PROFILE_PURGE_CACHE_CONTROL
-        if _vercel_purge_config() is not None
-        else COMPANY_PROFILE_CACHE_CONTROL
-    )
+    return COMPANY_PROFILE_CACHE_CONTROL
 
 
 def _public_origin_from_request(request: Request) -> str | None:
@@ -352,8 +357,8 @@ async def get_company_profile(symbol: str) -> JSONResponse:
         )
 
     try:
-        # Bypass the short in-memory snapshot so a CDN miss never freezes stale rows for an hour.
-        data = await dividend_service.store.load(bypass_cache=True)
+        # Use Redis when configured and skip local process memory so reads stay fresh across instances.
+        data = await dividend_service.store.load(use_memory_cache=False)
         clean_symbol = symbol.upper()
         items = [
             item

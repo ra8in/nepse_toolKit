@@ -8,6 +8,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+import api.cache as cache_mod
 import api.index as index_mod
 from api.dividends import (
     DividendService,
@@ -427,6 +428,16 @@ def isolated_dividend_service(monkeypatch):
     }
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://test:test@localhost/test")
+    for env_key in (
+        "UPSTASH_REDIS_REST_URL",
+        "UPSTASH_REDIS_REST_TOKEN",
+        "KV_REST_API_URL",
+        "KV_REST_API_TOKEN",
+        "VERCEL_TOKEN",
+        "VERCEL_PROJECT_ID",
+        "VERCEL_PROJECT_NAME",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setattr(
         "api.dividends.load_dividend_snapshot",
         lambda: copy.deepcopy(state["snapshot"]),
@@ -1506,3 +1517,137 @@ def test_vercel_cache_tag_purge_and_snapshot_warmup(isolated_dividend_service, m
     reload_purge_error = client.post("/api/dividends/reload", json={})
     assert reload_purge_error.status_code == 200
     assert reload_purge_error.json()["saved"] is True
+
+
+def test_upstash_redis_snapshot_cache_and_immediate_updates(
+    isolated_dividend_service, monkeypatch
+):
+    _, _, state = isolated_dividend_service
+    monkeypatch.setenv("KV_REST_API_URL", "https://example-redis.upstash.io/")
+    monkeypatch.setenv("KV_REST_API_TOKEN", "test-kv-token")
+
+    assert cache_mod.get_redis_credentials() == (
+        "https://example-redis.upstash.io",
+        "test-kv-token",
+    )
+
+    redis_kv: dict[str, str] = {}
+    redis_ttls: dict[str, int] = {}
+    neon_reads = {"snapshot": 0, "cooldown": 0}
+    fail_redis = {"value": False}
+
+    def counted_load():
+        neon_reads["snapshot"] += 1
+        return copy.deepcopy(state["snapshot"])
+
+    def counted_cooldown(seconds):
+        neon_reads["cooldown"] += 1
+        if state["reload_at"] is None:
+            return 0
+        return max(0, int(state["reload_at"] + seconds - time.monotonic()))
+
+    monkeypatch.setattr("api.dividends.load_dividend_snapshot", counted_load)
+    monkeypatch.setattr("api.dividends.get_reload_cooldown_remaining", counted_cooldown)
+
+    class FakeRedisResponse:
+        def __init__(self, status: int, body: Any) -> None:
+            self.status = status
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return self._body
+
+        async def text(self) -> str:
+            return str(self._body)
+
+    class FakeRedisSession:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def post(self, url, *, headers=None, json=None):
+            assert url == "https://example-redis.upstash.io/pipeline"
+            assert headers["Authorization"] == "Bearer test-kv-token"
+            if fail_redis["value"]:
+                return FakeRedisResponse(500, "redis down")
+            results = []
+            for cmd in json:
+                op = cmd[0]
+                key = cmd[1]
+                if op == "GET":
+                    results.append({"result": redis_kv.get(key)})
+                elif op == "SET":
+                    redis_kv[key] = cmd[2]
+                    if len(cmd) >= 5 and cmd[3] == "EX":
+                        redis_ttls[key] = int(cmd[4])
+                    results.append({"result": "OK"})
+            return FakeRedisResponse(200, results)
+
+    monkeypatch.setattr(cache_mod.aiohttp, "ClientSession", FakeRedisSession)
+
+    # 1. Cold Redis read loads Neon once, warms Redis, and sends no-store (since no VERCEL_TOKEN).
+    first = client.get("/api/dividends")
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "no-store"
+    assert neon_reads == {"snapshot": 1, "cooldown": 1}
+    assert cache_mod.REDIS_SNAPSHOT_KEY in redis_kv
+    assert first.json()["items"][0]["symbol"] == "OLDCO"
+
+    # 2. Subsequent visitor reads /api/dividends and /api/company/OLDCO without touching Neon.
+    second = client.get("/api/dividends")
+    assert second.status_code == 200
+    assert second.headers["cache-control"] == "no-store"
+    assert neon_reads == {"snapshot": 1, "cooldown": 1}
+
+    comp = client.get("/api/company/oldco")
+    assert comp.status_code == 200
+    assert comp.headers["cache-control"] == "no-store"
+    assert comp.json()["items"][0]["symbol"] == "OLDCO"
+    assert neon_reads == {"snapshot": 1, "cooldown": 1}
+
+    # 3. Check Updates saves to Neon AND updates Redis so every new visitor immediately sees TESTCO.
+    reload_res = client.post("/api/dividends/reload", json={})
+    assert reload_res.status_code == 200
+    assert reload_res.json()["saved"] is True
+    assert redis_ttls[cache_mod.REDIS_COOLDOWN_KEY] == 180
+
+    neon_reads_before_new_user = dict(neon_reads)
+    new_user = client.get("/api/dividends")
+    assert new_user.status_code == 200
+    new_body = new_user.json()
+    assert new_body["items"][0]["symbol"] == "TESTCO"
+    assert new_body["cooldown_remaining_seconds"] > 0
+    assert new_body["cooldown_until"] is not None
+    assert neon_reads == neon_reads_before_new_user
+
+    new_company_user = client.get("/api/company/TESTCO")
+    assert new_company_user.status_code == 200
+    assert new_company_user.json()["items"][0]["symbol"] == "TESTCO"
+    assert neon_reads == neon_reads_before_new_user
+
+    # 4. Adding VERCEL_TOKEN + VERCEL_PROJECT_ID alongside Redis restores purge-backed CDN caching.
+    monkeypatch.setenv("VERCEL_TOKEN", "test-vercel-token")
+    monkeypatch.setenv("VERCEL_PROJECT_ID", "prj_test_123")
+    cdn_enabled = client.get("/api/dividends")
+    assert cdn_enabled.status_code == 200
+    assert cdn_enabled.headers["cache-control"] == index_mod.ANNOUNCEMENTS_PURGE_CACHE_CONTROL
+
+    # 5. Redis outages fall back cleanly to Neon without breaking public reads.
+    monkeypatch.delenv("VERCEL_TOKEN", raising=False)
+    monkeypatch.delenv("VERCEL_PROJECT_ID", raising=False)
+    fail_redis["value"] = True
+    fallback = client.get("/api/dividends")
+    assert fallback.status_code == 200
+    assert fallback.json()["items"][0]["symbol"] == "TESTCO"
+    assert neon_reads["snapshot"] == neon_reads_before_new_user["snapshot"] + 1
