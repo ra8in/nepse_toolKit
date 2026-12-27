@@ -97,7 +97,7 @@ function toReactNode(node, key, route) {
   if (id?.startsWith("page-")) {
     props.hidden = id !== `page-${route.page}`;
   }
-  if (id === "nav-announcements" || id === "nav-calculator") {
+  if (id === "nav-announcements" || id === "nav-calculator" || id === "nav-calendar") {
     const active = id === `nav-${route.page}`;
     props.className = `site-nav-btn${active ? " active" : ""}`;
     props["aria-current"] = active ? "page" : "false";

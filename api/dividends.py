@@ -11,11 +11,13 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import aiohttp
-from nepalify import bs_to_ad
+from nepalify import ad_to_bs, bs_to_ad
 from nepse_data_api import Nepse
 from api.cache import UpstashSnapshotCache
+from api.calendar import fetch_nepse_holidays_for_ad_year, get_cached_holidays_for_ad_year
 from api.db import (
     _positive_decimal,
+    create_nepse_client,
     database_configured,
     get_reload_cooldown_remaining,
     load_dividend_snapshot,
@@ -28,8 +30,13 @@ logger = logging.getLogger("nepse.dividends")
 RELOAD_COOLDOWN_SECONDS = 180  # 3 minutes cooldown between live NEPSE reloads
 DEFAULT_BATCH_SIZE = 25
 MAX_STORED_ITEMS = 600
+LIVE_FETCH_TIMEOUT_SECONDS = 25.0
 
 _SYMBOL_IN_HEADLINE_RE = re.compile(r"\[([A-Za-z]+)\]\s*$")
+_BODY_SYMBOL_RE = re.compile(
+    r"(?:Annual\s+General\s+Meeting|Book\s+Clos(?:e|ure)|Dividend\s+Declaration)\s+of\s+([A-Za-z]{2,12})\b",
+    re.IGNORECASE,
+)
 _ALPHA_SYMBOL_RE = re.compile(r"^[A-Za-z]+$")
 _FY_RE = re.compile(r"Fiscal\s*Year\s*:\s*([0-9]{4}\s*[-/_]\s*[0-9]{2,4})", re.IGNORECASE)
 _HEADLINE_FY_RE = re.compile(
@@ -163,8 +170,30 @@ def parse_and_validate_book_close(
     return bc_iso
 
 
-def calculate_last_trading_day(book_close_str: str | None) -> str | None:
-    """Return last NEPSE trading day (Sun-Thu) before book close date as YYYY-MM-DD."""
+def _get_nepse_holiday_dates(
+    years: set[int], *, allow_live: bool = True
+) -> set[str]:
+    """Return NEPSE public holiday ISO dates for the requested AD years."""
+    dates: set[str] = set()
+    for yr in sorted(years):
+        try:
+            if allow_live and yr >= 2024:
+                by_date, _ = fetch_nepse_holidays_for_ad_year(yr)
+            else:
+                by_date, _ = get_cached_holidays_for_ad_year(yr)
+            dates.update(by_date.keys())
+        except Exception:
+            continue
+    return dates
+
+
+def calculate_last_trading_day(
+    book_close_str: str | None,
+    *,
+    holidays: set[str] | dict[str, Any] | None = None,
+    allow_live: bool = False,
+) -> str | None:
+    """Return last NEPSE trading day (Mon-Fri, excluding NEPSE holidays) before book close."""
     if not book_close_str:
         return None
     clean = str(book_close_str).strip().split("T", 1)[0]
@@ -173,10 +202,41 @@ def calculate_last_trading_day(book_close_str: str | None) -> str | None:
     except ValueError:
         return None
 
+    if holidays is not None:
+        holiday_dates = (
+            set(holidays.keys()) if isinstance(holidays, dict) else set(holidays)
+        )
+    else:
+        window_start = bc_date - timedelta(days=20)
+        holiday_dates = _get_nepse_holiday_dates(
+            {bc_date.year, (bc_date - timedelta(days=1)).year, window_start.year},
+            allow_live=allow_live,
+        )
+
     prev = bc_date - timedelta(days=1)
-    while prev.weekday() in (4, 5):  # Friday (4) and Saturday (5) are closed on NEPSE
+    for _ in range(31):
+        # NEPSE weekends are Saturday (5) and Sunday (6); also skip public holidays.
+        if prev.weekday() not in (5, 6) and prev.isoformat() not in holiday_dates:
+            return prev.isoformat()
         prev -= timedelta(days=1)
     return prev.isoformat()
+
+
+def refresh_cached_last_trading_days(
+    items: list[dict[str, Any]],
+    *,
+    holidays: set[str] | dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Recompute last_trading_day for items using supplied or cached/DB holidays."""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        bc = item.get("book_close_date")
+        if bc and (holidays is not None or str(bc)[:4] >= "2024"):
+            updated_ld = calculate_last_trading_day(bc, holidays=holidays, allow_live=False)
+            if updated_ld:
+                item["last_trading_day"] = updated_ld
+    return items
 
 
 def _normalize_fy(raw: str | None) -> str | None:
@@ -224,9 +284,32 @@ def _extract_bc_raw_from_news(cn: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_entry_symbol(
+    cn: dict[str, Any], company_map: dict[str, str] | None = None
+) -> str:
+    sec = cn.get("security") or {}
+    sym = str(sec.get("symbol") or "").strip().upper()
+    if sym:
+        return sym
+    headline = str(cn.get("newsHeadline") or "")
+    hl_m = _SYMBOL_IN_HEADLINE_RE.search(headline)
+    if hl_m:
+        return hl_m.group(1).upper()
+    body = _strip_html(cn.get("newsBody"))
+    body_m = _BODY_SYMBOL_RE.search(body)
+    if body_m:
+        cand = body_m.group(1).upper()
+        if company_map is None or cand in company_map:
+            return cand
+    return ""
+
+
 def resolve_book_close_from_news(
     records: list[dict[str, Any]],
     news_entries: list[dict[str, Any]],
+    *,
+    require_symbol_match: bool = False,
+    holidays: set[str] | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Attach cycle-matched book_close_date from company_news/disclosures when missing."""
     if not records or not news_entries:
@@ -242,20 +325,28 @@ def resolve_book_close_from_news(
             ann_d = None
 
         rec_sym = str(rec.get("symbol") or "").upper()
+        rec_fy = rec.get("fiscal_year")
         for entry in news_entries:
             cn = entry.get("companyNews") if "companyNews" in entry else entry
             if not isinstance(cn, dict):
                 continue
 
-            # When scanning global disclosure feed, match the same symbol
-            sec = cn.get("security") or {}
-            entry_sym = str(sec.get("symbol") or "").strip().upper()
-            if not entry_sym:
-                hl_m = _SYMBOL_IN_HEADLINE_RE.search(str(cn.get("newsHeadline") or ""))
-                if hl_m:
-                    entry_sym = hl_m.group(1).upper()
+            # When scanning global disclosure feed, require an explicit symbol match
+            entry_sym = _extract_entry_symbol(cn)
+            if require_symbol_match and (not entry_sym or entry_sym != rec_sym):
+                continue
             if entry_sym and rec_sym and entry_sym != rec_sym:
                 continue
+
+            headline = str(cn.get("newsHeadline") or "")
+            body = _strip_html(cn.get("newsBody"))
+            entry_fy = _extract_fy(headline, body)
+            if rec_fy and entry_fy and entry_fy != rec_fy:
+                b, c, r, _, _ = _extract_notice_rates(headline, body)
+                if not _pcts_match(
+                    rec, {"bonus_percent": b, "cash_percent": c, "right_percent": r}
+                ):
+                    continue
 
             news_date_str, _ = _split_datetime(cn.get("addedDate"))
             if news_date_str and ann_d:
@@ -273,7 +364,7 @@ def resolve_book_close_from_news(
             valid_bc = parse_and_validate_book_close(bc_raw, ann_str)
             if valid_bc:
                 rec["book_close_date"] = valid_bc
-                _enrich_timing_and_ltp(rec)
+                _enrich_timing_and_ltp(rec, holidays=holidays)
                 break
 
     return records
@@ -363,11 +454,16 @@ def _extract_notice_rates(
 
 
 def _enrich_timing_and_ltp(
-    item: dict[str, Any], ltp_map: dict[str, float] | None = None
+    item: dict[str, Any],
+    ltp_map: dict[str, float] | None = None,
+    *,
+    holidays: set[str] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute last_trading_day from book_close_date and attach LTP if available."""
     bc = item.get("book_close_date")
-    item["last_trading_day"] = calculate_last_trading_day(bc) if bc else None
+    item["last_trading_day"] = (
+        calculate_last_trading_day(bc, holidays=holidays) if bc else None
+    )
     if isinstance(ltp_map, dict):
         sym = str(item.get("symbol") or "").upper()
         ltp_val = ltp_map.get(sym)
@@ -397,11 +493,7 @@ def parse_disclosure_item(
         return None
 
     sec = item.get("security") or {}
-    symbol = str(sec.get("symbol") or "").strip().upper()
-    if not symbol:
-        match = _SYMBOL_IN_HEADLINE_RE.search(headline)
-        if match:
-            symbol = match.group(1).upper()
+    symbol = _extract_entry_symbol(item, company_map=company_map)
     if not symbol or not _ALPHA_SYMBOL_RE.match(symbol):
         return None
 
@@ -677,6 +769,47 @@ def _pct_tuple(item: dict[str, Any]) -> tuple[float, float, float]:
     )
 
 
+def _rate_matches(val_a: float, val_b: float, tol: float = 0.02) -> bool:
+    """Compare two dividend/right percentages allowing rounding noise without matching 0 vs non-zero."""
+    return (val_a == 0.0) == (val_b == 0.0) and abs(val_a - val_b) <= tol
+
+
+def _pcts_match(
+    item_a: dict[str, Any],
+    item_b: dict[str, Any],
+    *,
+    tol: float = 0.02,
+    allow_added_right: bool = False,
+) -> bool:
+    """Return True if two records share matching dividend/right rates (within rounding tolerance)."""
+    ba, ca, ra = _pct_tuple(item_a)
+    bb, cb, rb = _pct_tuple(item_b)
+    if _rate_matches(ba, bb, tol) and _rate_matches(ca, cb, tol) and _rate_matches(ra, rb, tol):
+        return True
+    if (
+        allow_added_right
+        and _rate_matches(ba, bb, tol)
+        and _rate_matches(ca, cb, tol)
+        and (ba > 0.0 or ca > 0.0)
+        and ((ra == 0.0 and rb > 0.0) or (rb == 0.0 and ra > 0.0))
+    ):
+        return True
+    return False
+
+
+def _is_right_only(item: dict[str, Any]) -> bool:
+    return (
+        _to_float(item.get("right_percent")) > 0
+        and _to_float(item.get("bonus_percent")) == 0
+        and _to_float(item.get("cash_percent")) == 0
+    )
+
+
+def _has_nonzero_rate(item: dict[str, Any]) -> bool:
+    b, c, r = _pct_tuple(item)
+    return b > 0.0 or c > 0.0 or r > 0.0
+
+
 def _dates_within_cycle(
     date_a: str | None, date_b: str | None, max_days: int = 120
 ) -> bool:
@@ -689,62 +822,208 @@ def _dates_within_cycle(
         return True
 
 
+def _same_announcement_cycle(
+    item_a: dict[str, Any], item_b: dict[str, Any], *, max_days: int = 120
+) -> bool:
+    """Return True if two notices belong to the same book-close or announcement window."""
+    bc_a = item_a.get("book_close_date")
+    bc_b = item_b.get("book_close_date")
+    if bc_a and bc_b:
+        return bc_a == bc_b
+    return _dates_within_cycle(
+        item_a.get("announcement_date"), item_b.get("announcement_date"), max_days=max_days
+    )
+
+
+def _is_completed_fy_for_announcement(fy_bs: str | None, ann_date: str | None) -> bool:
+    """Return True unless fy_bs is still in progress on ann_date (e.g. 2083-2084 in BS 2083)."""
+    if not fy_bs or not ann_date:
+        return True
+    try:
+        fy_start = int(str(fy_bs)[:4])
+        ann_d = date.fromisoformat(str(ann_date)[:10])
+        bs_y, bs_m, _ = ad_to_bs(ann_d.year, ann_d.month, ann_d.day)
+    except Exception:
+        return True
+    current_fy_start = bs_y if bs_m >= 4 else bs_y - 1
+    return fy_start < current_fy_start
+
+
+_SOURCE_FY_PRIORITY = {
+    "dividend": 4,
+    "corporate_action": 3,
+    "agm": 2,
+    "disclosure": 1,
+    "company_news": 0,
+}
+
+
+def _choose_preferred_fiscal_year(
+    rec_a: dict[str, Any], rec_b: dict[str, Any]
+) -> str | None:
+    """Choose the more reliable BS fiscal year when two cycle-matched notices disagree."""
+    fy_a = rec_a.get("fiscal_year")
+    fy_b = rec_b.get("fiscal_year")
+    if not fy_a:
+        return fy_b
+    if not fy_b or fy_a == fy_b:
+        return fy_a
+
+    def _score(rec: dict[str, Any], fy_val: str) -> tuple[int, int, int]:
+        completed = 1 if _is_completed_fy_for_announcement(fy_val, rec.get("announcement_date")) else 0
+        src_prio = _SOURCE_FY_PRIORITY.get(str(rec.get("source_kind") or ""), 1)
+        try:
+            fy_start = int(str(fy_val)[:4])
+        except ValueError:
+            fy_start = 0
+        return (completed, src_prio, fy_start)
+
+    return fy_a if _score(rec_a, fy_a) >= _score(rec_b, fy_b) else fy_b
+
+
 def _find_matching_key(
     merged: dict[str, dict[str, Any]], item: dict[str, Any]
 ) -> str:
-    """Match by (symbol, fiscal_year), or attach fy-less book-close/right notice to matching pcts."""
-    exact = _record_key(item)
-    if exact in merged:
-        # Keep separate if one is a pure right issue and the other is pure dividend in same FY
-        prev = merged[exact]
-        prev_is_right_only = (
-            _to_float(prev.get("right_percent")) > 0
-            and _to_float(prev.get("bonus_percent")) == 0
-            and _to_float(prev.get("cash_percent")) == 0
-        )
-        new_is_right_only = (
-            _to_float(item.get("right_percent")) > 0
-            and _to_float(item.get("bonus_percent")) == 0
-            and _to_float(item.get("cash_percent")) == 0
-        )
-        if prev_is_right_only != new_is_right_only:
-            if new_is_right_only:
-                return f"{exact}:right"
-
-            # Keep the dividend at the canonical key when it arrives after a
-            # right-only record for the same fiscal year.
-            merged[f"{exact}:right"] = merged.pop(exact)
-            return exact
-        return exact
-
+    """Match by (symbol, fiscal_year), attach FY-less notices, or collapse cross-FY duplicates."""
     symbol = str(item.get("symbol") or "").upper()
     fy = item.get("fiscal_year")
-    pcts = _pct_tuple(item)
-    item_date = item.get("announcement_date")
+    exact = _record_key(item)
+    target_key = exact
+
+    if exact in merged:
+        prev = merged[exact]
+        prev_is_right_only = _is_right_only(prev)
+        new_is_right_only = _is_right_only(item)
+        if prev_is_right_only != new_is_right_only:
+            if new_is_right_only:
+                target_key = f"{exact}:right"
+            else:
+                # Keep the dividend at the canonical key when it arrives after a
+                # right-only record for the same fiscal year.
+                merged[f"{exact}:right"] = merged.pop(exact)
+                return exact
+        else:
+            return exact
+
+    if target_key in merged:
+        return target_key
 
     if not fy:
         for k, existing in merged.items():
             if existing.get("symbol") != symbol:
                 continue
-            if _pct_tuple(existing) == pcts and _dates_within_cycle(
-                existing.get("announcement_date"), item_date
+            if _pcts_match(existing, item, allow_added_right=True) and _same_announcement_cycle(
+                existing, item, max_days=120
             ):
                 return k
-    else:
-        for k, existing in list(merged.items()):
-            if existing.get("symbol") != symbol or existing.get("fiscal_year"):
-                continue
-            if _pct_tuple(existing) == pcts and _dates_within_cycle(
-                existing.get("announcement_date"), item_date
-            ):
-                merged[exact] = merged.pop(k)
-                merged[exact]["fiscal_year"] = fy
-                return exact
+        return target_key
 
-    return exact
+    # Attach an already-inserted FY-less notice (e.g. Book Close / Right notice) to this FY key.
+    for k, existing in list(merged.items()):
+        if existing.get("symbol") != symbol or existing.get("fiscal_year"):
+            continue
+        if _pcts_match(existing, item, allow_added_right=True) and _same_announcement_cycle(
+            existing, item, max_days=120
+        ):
+            merged[target_key] = merged.pop(k)
+            merged[target_key]["fiscal_year"] = fy
+            return target_key
+
+    # Collapse cross-FY duplicates from the same cycle (e.g., MSHL 83/84 AGM vs 82/83 bonus).
+    if _has_nonzero_rate(item):
+        new_is_right_only = _is_right_only(item)
+        for k, existing in list(merged.items()):
+            if existing.get("symbol") != symbol or not existing.get("fiscal_year"):
+                continue
+            existing_is_right_only = _is_right_only(existing)
+            if existing_is_right_only != new_is_right_only and (
+                _to_float(existing.get("bonus_percent")) + _to_float(existing.get("cash_percent")) == 0
+                or _to_float(item.get("bonus_percent")) + _to_float(item.get("cash_percent")) == 0
+            ):
+                continue
+            if _pcts_match(existing, item, allow_added_right=True) and _same_announcement_cycle(
+                existing, item, max_days=90
+            ):
+                preferred_fy = _choose_preferred_fiscal_year(existing, item)
+                if preferred_fy and preferred_fy != existing.get("fiscal_year"):
+                    suffix = ":right" if k.endswith(":right") else ""
+                    preferred_key = f"{symbol}:{preferred_fy}{suffix}"
+                    if preferred_key not in merged:
+                        merged[preferred_key] = merged.pop(k)
+                        merged[preferred_key]["fiscal_year"] = preferred_fy
+                        return preferred_key
+                return k
+
+    return target_key
 
 
 _STATUS_RANK = {"proposed": 1, "agm_notice": 2, "approved": 3}
+
+
+def _combine_records(
+    prev: dict[str, Any],
+    item: dict[str, Any],
+    *,
+    mark_live: bool = False,
+    ltp_map: dict[str, float] | None = None,
+    holidays: set[str] | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge two normalized announcement records for the same corporate action cycle."""
+    combined = dict(prev)
+    if item.get("company_name") and item["company_name"] != item["symbol"]:
+        combined["company_name"] = item["company_name"]
+
+    prev_rank = _STATUS_RANK.get(prev.get("status", "proposed"), 1)
+    new_rank = _STATUS_RANK.get(item.get("status", "proposed"), 1)
+    prev_dt = (prev.get("announcement_date") or "", prev.get("announcement_time") or "")
+    new_dt = (item.get("announcement_date") or "", item.get("announcement_time") or "")
+    is_newer_or_same_dt = not prev.get("announcement_date") or new_dt >= prev_dt
+
+    for pct_field in ("bonus_percent", "cash_percent", "right_percent"):
+        new_val = _to_float(item.get(pct_field))
+        old_val = _to_float(prev.get(pct_field))
+        if new_val > 0 and (
+            old_val == 0
+            or (
+                item.get("source_kind") != "corporate_action"
+                and (new_rank > prev_rank or (new_rank == prev_rank and is_newer_or_same_dt))
+            )
+        ):
+            combined[pct_field] = new_val
+
+    if item.get("cash_is_per_share"):
+        combined["cash_is_per_share"] = True
+
+    if item.get("book_close_date"):
+        # Only attach book close if valid relative to combined announcement date
+        valid_bc = parse_and_validate_book_close(
+            item["book_close_date"], combined.get("announcement_date")
+        )
+        if valid_bc:
+            combined["book_close_date"] = valid_bc
+
+    if item.get("announcement_date"):
+        if is_newer_or_same_dt:
+            combined["announcement_date"] = item["announcement_date"]
+            combined["announcement_time"] = item.get("announcement_time")
+
+    if item.get("ltp") and float(item["ltp"]) > 0:
+        combined["ltp"] = item["ltp"]
+
+    if item.get("face_value") and _to_float(item.get("face_value")) > 0:
+        combined["face_value"] = round(float(item["face_value"]), 2)
+
+    if item.get("headline") and not combined.get("headline"):
+        combined["headline"] = item["headline"]
+
+    if new_rank >= prev_rank:
+        combined["status"] = item.get("status", "proposed")
+        combined["status_label"] = item.get("status_label", "Proposed")
+
+    if mark_live or prev.get("is_live"):
+        combined["is_live"] = True
+
+    return _enrich_timing_and_ltp(combined, ltp_map, holidays=holidays)
 
 
 def _merge_one(
@@ -753,6 +1032,7 @@ def _merge_one(
     *,
     mark_live: bool,
     ltp_map: dict[str, float] | None = None,
+    holidays: set[str] | dict[str, Any] | None = None,
 ) -> None:
     """Insert or enrich a single normalized dividend record inside merged map."""
     item = dict(raw)
@@ -761,54 +1041,11 @@ def _merge_one(
     key = _find_matching_key(merged, item)
     prev = merged.get(key)
     if not prev:
-        merged[key] = _enrich_timing_and_ltp(item, ltp_map)
+        merged[key] = _enrich_timing_and_ltp(item, ltp_map, holidays=holidays)
     else:
-        combined = dict(prev)
-        if item.get("company_name") and item["company_name"] != item["symbol"]:
-            combined["company_name"] = item["company_name"]
-
-        for pct_field in ("bonus_percent", "cash_percent", "right_percent"):
-            new_val = _to_float(item.get(pct_field))
-            old_val = _to_float(prev.get(pct_field))
-            if new_val > 0 and (old_val == 0 or item.get("source_kind") != "corporate_action"):
-                combined[pct_field] = new_val
-
-        if item.get("cash_is_per_share"):
-            combined["cash_is_per_share"] = True
-
-        if item.get("book_close_date"):
-            # Only attach book close if valid relative to combined announcement date
-            valid_bc = parse_and_validate_book_close(
-                item["book_close_date"], combined.get("announcement_date")
-            )
-            if valid_bc:
-                combined["book_close_date"] = valid_bc
-
-        if item.get("announcement_date"):
-            prev_dt = (prev.get("announcement_date") or "", prev.get("announcement_time") or "")
-            new_dt = (item.get("announcement_date") or "", item.get("announcement_time") or "")
-            if not prev.get("announcement_date") or new_dt > prev_dt:
-                combined["announcement_date"] = item["announcement_date"]
-                combined["announcement_time"] = item.get("announcement_time")
-
-        if item.get("ltp") and float(item["ltp"]) > 0:
-            combined["ltp"] = item["ltp"]
-
-        if item.get("face_value") and _to_float(item.get("face_value")) > 0:
-            combined["face_value"] = round(float(item["face_value"]), 2)
-
-        if item.get("headline") and not combined.get("headline"):
-            combined["headline"] = item["headline"]
-
-        prev_rank = _STATUS_RANK.get(prev.get("status", "proposed"), 1)
-        new_rank = _STATUS_RANK.get(item.get("status", "proposed"), 1)
-        if new_rank >= prev_rank:
-            combined["status"] = item.get("status", "proposed")
-            combined["status_label"] = item.get("status_label", "Proposed")
-
-        if mark_live:
-            combined["is_live"] = True
-        merged[key] = _enrich_timing_and_ltp(combined, ltp_map)
+        merged[key] = _combine_records(
+            prev, item, mark_live=mark_live, ltp_map=ltp_map, holidays=holidays
+        )
 
     right_key = f"{key}:right"
     if (
@@ -823,12 +1060,80 @@ def _merge_one(
             )
             if valid_bc:
                 merged[key]["book_close_date"] = valid_bc
-                _enrich_timing_and_ltp(merged[key], ltp_map)
+                _enrich_timing_and_ltp(merged[key], ltp_map, holidays=holidays)
         if _STATUS_RANK.get(extra_right.get("status", "proposed"), 1) > _STATUS_RANK.get(
             merged[key].get("status", "proposed"), 1
         ):
             merged[key]["status"] = extra_right["status"]
             merged[key]["status_label"] = extra_right.get("status_label", "Proposed")
+
+
+def _consolidate_cross_fy_duplicates(
+    merged: dict[str, dict[str, Any]],
+    *,
+    ltp_map: dict[str, float] | None = None,
+    holidays: set[str] | dict[str, Any] | None = None,
+) -> None:
+    """Collapse any remaining same-symbol cross-FY duplicates that share book close or cycle."""
+    by_symbol: dict[str, list[str]] = {}
+    for k, rec in merged.items():
+        by_symbol.setdefault(str(rec.get("symbol") or "").upper(), []).append(k)
+
+    for sym, keys in by_symbol.items():
+        if len(keys) < 2:
+            continue
+        i = 0
+        while i < len(keys):
+            k1 = keys[i]
+            if k1 not in merged:
+                i += 1
+                continue
+            j = i + 1
+            while j < len(keys):
+                k2 = keys[j]
+                if k2 not in merged or k1 not in merged:
+                    j += 1
+                    continue
+                r1, r2 = merged[k1], merged[k2]
+                if not (_has_nonzero_rate(r1) and _has_nonzero_rate(r2)):
+                    j += 1
+                    continue
+                if (_is_right_only(r1) != _is_right_only(r2)) and (
+                    _to_float(r1.get("bonus_percent")) + _to_float(r1.get("cash_percent")) == 0
+                    or _to_float(r2.get("bonus_percent")) + _to_float(r2.get("cash_percent")) == 0
+                ):
+                    j += 1
+                    continue
+                same_bc = bool(
+                    r1.get("book_close_date")
+                    and r1.get("book_close_date") == r2.get("book_close_date")
+                )
+                if not (
+                    _pcts_match(r1, r2, allow_added_right=True)
+                    and (same_bc or _same_announcement_cycle(r1, r2, max_days=60))
+                ):
+                    j += 1
+                    continue
+
+                preferred_fy = _choose_preferred_fiscal_year(r1, r2)
+                if preferred_fy and r2.get("fiscal_year") == preferred_fy and r1.get("fiscal_year") != preferred_fy:
+                    keep_key, drop_key = k2, k1
+                else:
+                    keep_key, drop_key = k1, k2
+
+                kept = _combine_records(
+                    merged[keep_key],
+                    merged.pop(drop_key),
+                    ltp_map=ltp_map,
+                    holidays=holidays,
+                )
+                if preferred_fy:
+                    kept["fiscal_year"] = preferred_fy
+                merged[keep_key] = kept
+                if keep_key != k1:
+                    k1 = keep_key
+                j += 1
+            i += 1
 
 
 def merge_announcements(
@@ -837,6 +1142,7 @@ def merge_announcements(
     *,
     mark_live: bool = False,
     ltp_map: dict[str, float] | None = None,
+    holidays: set[str] | dict[str, Any] | None = None,
     max_items: int = MAX_STORED_ITEMS,
 ) -> list[dict[str, Any]]:
     """Merge dividend announcements without duplicates and sort newest first."""
@@ -845,10 +1151,12 @@ def merge_announcements(
     for raw_existing in existing:
         copy = dict(raw_existing)
         copy["is_live"] = False
-        _merge_one(merged, copy, mark_live=False, ltp_map=ltp_map)
+        _merge_one(merged, copy, mark_live=False, ltp_map=ltp_map, holidays=holidays)
 
     for raw in incoming:
-        _merge_one(merged, raw, mark_live=mark_live, ltp_map=ltp_map)
+        _merge_one(merged, raw, mark_live=mark_live, ltp_map=ltp_map, holidays=holidays)
+
+    _consolidate_cross_fy_duplicates(merged, ltp_map=ltp_map, holidays=holidays)
 
     sorted_items = sorted(
         merged.values(),
@@ -995,12 +1303,14 @@ class NepseDividendFetcher:
 
     def _init_session_metadata(
         self,
+        *,
+        need_payload_id: bool = True,
     ) -> tuple[
         dict[str, str], dict[str, str], dict[str, int], list[str], dict[str, float], int
     ]:
-        nepse = Nepse()
+        nepse = create_nepse_client(timeout=(5.0, 10.0))
         headers = nepse._get_auth_headers()
-        stock_payload_id = nepse._get_stock_payload_id()
+        stock_payload_id = nepse._get_stock_payload_id() if need_payload_id else 0
         comp_list = nepse.get_company_list()
         sec_list = nepse.get_security_list()
 
@@ -1143,6 +1453,19 @@ class NepseDividendFetcher:
             "listing_date": listing_date,
         }
 
+    async def fetch_holiday_dates(self, years: set[int]) -> set[str]:
+        """Load NEPSE holiday dates for the given AD years with a bounded timeout."""
+        if not years:
+            return set()
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_get_nepse_holiday_dates, years, allow_live=True),
+                timeout=10.0,
+            )
+        except Exception as exc:
+            logger.warning("Timed out/failed loading NEPSE holidays %s: %s", sorted(years), exc)
+            return _get_nepse_holiday_dates(years, allow_live=False)
+
     async def _fetch_company_records(
         self,
         session: aiohttp.ClientSession,
@@ -1150,6 +1473,7 @@ class NepseDividendFetcher:
         sec_id: int,
         company_name: str,
         ltp_map: dict[str, float] | None = None,
+        holidays: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         base = Nepse.BASE_URL
         divs_raw, agms_raw, news_raw, cas_raw = await asyncio.gather(
@@ -1181,11 +1505,15 @@ class NepseDividendFetcher:
                 if parsed:
                     items.append(parsed)
         if isinstance(news_raw, list) and items:
-            resolve_book_close_from_news(items, news_raw)
+            resolve_book_close_from_news(items, news_raw, holidays=holidays)
+        if holidays is not None and items:
+            refresh_cached_last_trading_days(items, holidays=holidays)
         return items
 
     async def fetch_disclosures(
         self,
+        *,
+        need_payload_id: bool = True,
     ) -> tuple[
         list[dict[str, Any]],
         dict[str, str],
@@ -1204,7 +1532,9 @@ class NepseDividendFetcher:
             active_eq,
             ltp_map,
             stock_payload_id,
-        ) = await asyncio.to_thread(self._init_session_metadata)
+        ) = await asyncio.to_thread(
+            self._init_session_metadata, need_payload_id=need_payload_id
+        )
         connector = aiohttp.TCPConnector(ssl=False, limit=8)
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
             disc = await self._get_json(
@@ -1220,7 +1550,9 @@ class NepseDividendFetcher:
                 if parsed:
                     items.append(parsed)
             if items and raw_disclosures:
-                resolve_book_close_from_news(items, raw_disclosures)
+                resolve_book_close_from_news(
+                    items, raw_disclosures, require_symbol_match=True
+                )
 
         return (
             items,
@@ -1241,10 +1573,13 @@ class NepseDividendFetcher:
         payload_id: int,
         company_name: str,
         ltp_map: dict[str, float] | None = None,
+        holidays: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, int]:
         """Fetch announcements and security profile concurrently while isolating per-call failures."""
         records_res, profile_res = await asyncio.gather(
-            self._fetch_company_records(session, symbol, sec_id, company_name, ltp_map),
+            self._fetch_company_records(
+                session, symbol, sec_id, company_name, ltp_map
+            ),
             self._fetch_company_profile(session, symbol, sec_id, payload_id, company_name),
             return_exceptions=True,
         )
@@ -1272,7 +1607,7 @@ class NepseDividendFetcher:
         """Fetch live records and security profile for one company in a single NEPSE session."""
         sym = symbol.strip().upper()
         headers, company_map, sec_id_map, _, ltp_map, stock_payload_id = await asyncio.to_thread(
-            self._init_session_metadata
+            self._init_session_metadata, need_payload_id=True
         )
         sec_id = sec_id_map.get(sym)
         if not sec_id:
@@ -1402,6 +1737,36 @@ def _ltp_by_symbol(items: list[dict[str, Any]]) -> dict[str, float]:
     return prices
 
 
+def _last_trading_days_snapshot(items: list[dict[str, Any]]) -> list[tuple[str, str | None, str | None]]:
+    """Return compact signatures for comparing dedup/last_trading_day changes before DB save."""
+    return [
+        (
+            str(item.get("symbol") or ""),
+            item.get("fiscal_year"),
+            item.get("last_trading_day"),
+        )
+        for item in items
+    ]
+
+
+def _relevant_holiday_years(items: list[dict[str, Any]]) -> set[int]:
+    """Collect recent/upcoming AD years (2024+) whose book-close dates need NEPSE holidays."""
+    now_year = datetime.now(timezone.utc).year
+    years = {now_year - 1, now_year, now_year + 1}
+    for item in items:
+        bc = item.get("book_close_date")
+        if not bc:
+            continue
+        try:
+            yr = int(str(bc)[:4])
+        except ValueError:
+            continue
+        if yr >= 2024:
+            years.add(yr)
+            years.add(yr - 1)
+    return {y for y in years if y >= 2024}
+
+
 class ReloadCooldownError(Exception):
     """Raised when live NEPSE reload is requested before cooldown expires."""
 
@@ -1490,6 +1855,13 @@ class DividendService:
             "items": data.get("items", []),
         }
 
+    async def _resolve_holidays_for_items(self, items: list[dict[str, Any]]) -> set[str]:
+        years = _relevant_holiday_years(items)
+        fetch_fn = getattr(self.fetcher, "fetch_holiday_dates", None)
+        if callable(fetch_fn):
+            return await fetch_fn(years)
+        return _get_nepse_holiday_dates(years, allow_live=False)
+
     async def reload_live(self, symbol: str | None = None) -> dict[str, Any]:
         """Fetch live NEPSE data with cooldown, merge into existing records, and save."""
         clean_symbol = symbol.strip().upper() if symbol and symbol.strip() else None
@@ -1525,24 +1897,36 @@ class DividendService:
         if clean_symbol:
             with_profile = getattr(self.fetcher, "fetch_symbol_with_profile", None)
             if callable(with_profile):
-                fresh, ltp_map, profile = await with_profile(clean_symbol)
+                fresh, ltp_map, profile = await asyncio.wait_for(
+                    with_profile(clean_symbol),
+                    timeout=LIVE_FETCH_TIMEOUT_SECONDS,
+                )
                 if profile:
                     company_profiles.append(profile)
             else:
-                fresh, ltp_map = await self.fetcher.fetch_symbol(clean_symbol)
+                fresh, ltp_map = await asyncio.wait_for(
+                    self.fetcher.fetch_symbol(clean_symbol),
+                    timeout=LIVE_FETCH_TIMEOUT_SECONDS,
+                )
         else:
-            disc_res = await self.fetcher.fetch_disclosures()
+            disc_res = await asyncio.wait_for(
+                self.fetcher.fetch_disclosures(),
+                timeout=LIVE_FETCH_TIMEOUT_SECONDS,
+            )
             fresh = disc_res[0]
             if len(disc_res) >= 6:
                 ltp_map = disc_res[5]
             if len(disc_res) >= 7:
                 raw_disclosures = disc_res[6]
 
+        holidays = await self._resolve_holidays_for_items(existing_items + fresh)
         merged = merge_announcements(
-            existing_items, fresh, mark_live=True, ltp_map=ltp_map
+            existing_items, fresh, mark_live=True, ltp_map=ltp_map, holidays=holidays
         )
         if raw_disclosures:
-            resolve_book_close_from_news(merged, raw_disclosures)
+            resolve_book_close_from_news(
+                merged, raw_disclosures, require_symbol_match=True, holidays=holidays
+            )
 
         _attach_profile_face_values(merged, company_profiles)
 
@@ -1551,7 +1935,10 @@ class DividendService:
         total_companies = saved.get("total_companies", 0)
         was_saved = False
         ltps_changed = _ltp_by_symbol(merged) != _ltp_by_symbol(existing_items)
-        if fresh or company_profiles or ltps_changed:
+        structure_changed = _last_trading_days_snapshot(merged) != _last_trading_days_snapshot(
+            existing_items
+        )
+        if fresh or company_profiles or ltps_changed or structure_changed:
             snapshot_payload = {
                 "last_updated": utc_now_iso(),
                 "batch_cursor": saved.get("batch_cursor", 0),
@@ -1593,12 +1980,15 @@ class DividendService:
         if not fresh_items and batch_result.get("errors", 0) > 0:
             raise RuntimeError("NEPSE update returned no valid records; kept existing saved list.")
 
+        holidays = await self._resolve_holidays_for_items(existing_items + fresh_items)
         merged = merge_announcements(
-            existing_items, fresh_items, mark_live=False, ltp_map=ltp_map
+            existing_items, fresh_items, mark_live=False, ltp_map=ltp_map, holidays=holidays
         )
         raw_disclosures = batch_result.get("raw_disclosures") or []
         if raw_disclosures:
-            resolve_book_close_from_news(merged, raw_disclosures)
+            resolve_book_close_from_news(
+                merged, raw_disclosures, require_symbol_match=True, holidays=holidays
+            )
         company_profiles = batch_result.get("company_profiles", [])
         _attach_profile_face_values(merged, company_profiles)
         updated = await self.store.save(

@@ -188,3 +188,24 @@ CREATE TABLE IF NOT EXISTS sync_log (
     rows_updated INTEGER NOT NULL DEFAULT 0,
     error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS nepse_holidays (
+    id BIGSERIAL PRIMARY KEY,
+    holiday_date DATE NOT NULL,
+    ad_year INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    source VARCHAR(24) NOT NULL DEFAULT 'nepse',
+    nepse_holiday_id BIGINT,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (holiday_date, description)
+);
+
+CREATE INDEX IF NOT EXISTS nepse_holidays_year_idx
+    ON nepse_holidays (ad_year, holiday_date);
+
+CREATE TABLE IF NOT EXISTS nepse_holiday_years (
+    ad_year INTEGER PRIMARY KEY,
+    holiday_count INTEGER NOT NULL DEFAULT 0,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

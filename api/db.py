@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 API_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = API_DIR / "schema.sql"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+logger = logging.getLogger("nepse.db")
 STATUS_LABELS = {
     "proposed": "Proposed",
     "agm_notice": "AGM Notice",
@@ -68,9 +71,33 @@ def _connect(*, prefer_direct: bool = False):
 
     return psycopg.connect(
         database_url,
-        connect_timeout=15,
+        connect_timeout=10,
         row_factory=dict_row,
     )
+
+
+def create_nepse_client(*, timeout: tuple[float, float] | float = (5.0, 10.0), **kwargs: Any):
+    """Create a nepse_data_api.Nepse client with an enforced HTTP request timeout."""
+    from nepse_data_api import Nepse
+
+    class _TimeoutNepse(Nepse):
+        def authenticate(self_inner) -> None:
+            if not getattr(self_inner, "_timeout_wrapped", False) and getattr(
+                self_inner, "session", None
+            ) is not None:
+                orig_request = self_inner.session.request
+                self_inner.session.request = (
+                    lambda method, url, **req_kwargs: orig_request(
+                        method,
+                        url,
+                        timeout=req_kwargs.pop("timeout", timeout),
+                        **req_kwargs,
+                    )
+                )
+                self_inner._timeout_wrapped = True
+            super().authenticate()
+
+    return _TimeoutNepse(**kwargs)
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -223,7 +250,7 @@ def save_dividend_snapshot(
         tuple[str, str, str, Decimal | None, Decimal | None, Decimal | None], str
     ] = {}
     fy_cleanup_keys: set[
-        tuple[str, str, Decimal | None, Decimal | None, Decimal | None, date | None]
+        tuple[str, str, Decimal | None, Decimal | None, Decimal | None, date | None, date | None, str]
     ] = set()
     status_rank = {"proposed": 1, "agm_notice": 2, "approved": 3}
 
@@ -268,7 +295,16 @@ def save_dividend_snapshot(
                     dedup_key = f"{fy_bs}:{action_type}:{sequence_no}"
                     fy_dedup_by_amount[amount_sig] = dedup_key
                 fy_cleanup_keys.add(
-                    (symbol, action_type, bonus, cash, right_percent, announcement_date)
+                    (
+                        symbol,
+                        action_type,
+                        bonus,
+                        cash,
+                        right_percent,
+                        announcement_date,
+                        book_close_date,
+                        dedup_key,
+                    )
                 )
             else:
                 sequence_no = 1
@@ -466,28 +502,75 @@ def save_dividend_snapshot(
                 )
 
             cleanup_rows = [
-                (company_ids[sym], action_type, bonus, cash, right_percent, ann_date)
-                for (sym, action_type, bonus, cash, right_percent, ann_date) in fy_cleanup_keys
+                (
+                    company_ids[sym],
+                    action_type,
+                    bonus,
+                    cash,
+                    right_percent,
+                    ann_date,
+                    bc_date,
+                    dedup_key,
+                )
+                for (
+                    sym,
+                    action_type,
+                    bonus,
+                    cash,
+                    right_percent,
+                    ann_date,
+                    bc_date,
+                    dedup_key,
+                ) in fy_cleanup_keys
                 if sym in company_ids
             ]
             if cleanup_rows:
-                cleanup_tuple = "(%s::BIGINT, %s, %s::NUMERIC, %s::NUMERIC, %s::NUMERIC, %s::DATE)"
+                cleanup_tuple = (
+                    "(%s::BIGINT, %s, %s::NUMERIC, %s::NUMERIC, %s::NUMERIC, %s::DATE, %s::DATE, %s)"
+                )
                 cleanup_values = ", ".join([cleanup_tuple] * len(cleanup_rows))
                 cur.execute(
                     f"""
                     DELETE FROM corporate_actions AS ca
                     USING (VALUES {cleanup_values})
-                        AS v(company_id, action_type, bonus_percent, cash_percent, right_percent, announcement_date)
-                    WHERE ca.fiscal_year_id IS NULL
-                      AND ca.company_id = v.company_id
+                        AS v(
+                            company_id, action_type, bonus_percent, cash_percent,
+                            right_percent, announcement_date, book_close_date, dedup_key
+                        )
+                    WHERE ca.company_id = v.company_id
                       AND ca.action_type = v.action_type
-                      AND ca.bonus_percent IS NOT DISTINCT FROM v.bonus_percent
-                      AND ca.cash_percent IS NOT DISTINCT FROM v.cash_percent
-                      AND ca.right_percent IS NOT DISTINCT FROM v.right_percent
+                      AND ca.dedup_key <> v.dedup_key
+                      AND (COALESCE(ca.bonus_percent, 0) = 0) = (COALESCE(v.bonus_percent, 0) = 0)
+                      AND (COALESCE(ca.cash_percent, 0) = 0) = (COALESCE(v.cash_percent, 0) = 0)
+                      AND (COALESCE(ca.right_percent, 0) = 0) = (COALESCE(v.right_percent, 0) = 0)
+                      AND ABS(COALESCE(ca.bonus_percent, 0) - COALESCE(v.bonus_percent, 0)) <= 0.02
+                      AND ABS(COALESCE(ca.cash_percent, 0) - COALESCE(v.cash_percent, 0)) <= 0.02
+                      AND ABS(COALESCE(ca.right_percent, 0) - COALESCE(v.right_percent, 0)) <= 0.02
                       AND (
-                          ca.announcement_date IS NULL
-                          OR v.announcement_date IS NULL
-                          OR ABS(ca.announcement_date - v.announcement_date) <= 120
+                          (
+                              ca.fiscal_year_id IS NULL
+                              AND (
+                                  ca.announcement_date IS NULL
+                                  OR v.announcement_date IS NULL
+                                  OR ABS(ca.announcement_date - v.announcement_date) <= 120
+                              )
+                          )
+                          OR (
+                              (
+                                  COALESCE(v.bonus_percent, 0) > 0
+                                  OR COALESCE(v.cash_percent, 0) > 0
+                                  OR COALESCE(v.right_percent, 0) > 0
+                              )
+                              AND (
+                                  (v.book_close_date IS NOT NULL AND ca.book_close_date = v.book_close_date)
+                                  OR (
+                                      (ca.book_close_date IS NULL OR v.book_close_date IS NULL)
+                                      AND ca.announcement_date IS NOT NULL
+                                      AND v.announcement_date IS NOT NULL
+                                      AND ABS(ca.announcement_date - v.announcement_date) <= 45
+                                  )
+                              )
+                          )
                       )
                     """,
                     [value for row in cleanup_rows for value in row],
@@ -733,6 +816,213 @@ def reserve_reload_slot(cooldown_seconds: int) -> int:
     return max(0, int(row["remaining"] or 0)) if row else 0
 
 
+def _normalize_holiday_rows(
+    ad_year: int, items: list[dict[str, Any]]
+) -> list[tuple[date, int, str, int | None]]:
+    """Normalize NEPSE holiday payloads into deduplicated (date, ad_year, description, nepse_id) rows."""
+    seen: set[tuple[date, str]] = set()
+    rows: list[tuple[date, int, str, int | None]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        holiday_date = _parse_date(item.get("holidayDate") or item.get("holiday_date"))
+        if holiday_date is None or holiday_date.year != ad_year:
+            continue
+        desc = str(
+            item.get("holidayDescription")
+            or item.get("description")
+            or "NEPSE Holiday"
+        ).strip()
+        if not desc:
+            desc = "NEPSE Holiday"
+        key = (holiday_date, desc)
+        if key in seen:
+            continue
+        seen.add(key)
+        raw_id = item.get("id") if item.get("id") is not None else item.get("nepse_holiday_id")
+        try:
+            nepse_id = int(raw_id) if raw_id is not None else None
+        except (TypeError, ValueError):
+            nepse_id = None
+        rows.append((holiday_date, ad_year, desc, nepse_id))
+    return rows
+
+
+def save_nepse_holidays(
+    ad_year: int,
+    items: list[dict[str, Any]],
+    *,
+    source: str = "nepse",
+) -> dict[str, Any]:
+    """Upsert official NEPSE holidays for one AD year and record sync metadata."""
+    rows = _normalize_holiday_rows(ad_year, items)
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            if rows:
+                cur.execute(
+                    """
+                    INSERT INTO nepse_holidays (
+                        holiday_date, ad_year, description, source, nepse_holiday_id
+                    ) VALUES """
+                    + _bulk_placeholders(len(rows), 5)
+                    + """
+                    ON CONFLICT (holiday_date, description) DO UPDATE SET
+                        ad_year = EXCLUDED.ad_year,
+                        source = EXCLUDED.source,
+                        nepse_holiday_id = COALESCE(EXCLUDED.nepse_holiday_id, nepse_holidays.nepse_holiday_id),
+                        updated_at = now()
+                    """,
+                    [
+                        value
+                        for holiday_date, yr, desc, nepse_id in rows
+                        for value in (holiday_date, yr, desc, source, nepse_id)
+                    ],
+                )
+                keep_tuples = ", ".join(["(%s::DATE, %s::TEXT)"] * len(rows))
+                cur.execute(
+                    f"""
+                    DELETE FROM nepse_holidays
+                    WHERE ad_year = %s
+                      AND source = %s
+                      AND (holiday_date, description) NOT IN (VALUES {keep_tuples})
+                    """,
+                    [
+                        ad_year,
+                        source,
+                        *[val for holiday_date, _, desc, _ in rows for val in (holiday_date, desc)],
+                    ],
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM nepse_holidays WHERE ad_year = %s AND source = %s",
+                    (ad_year, source),
+                )
+
+            cur.execute(
+                """
+                INSERT INTO nepse_holiday_years (ad_year, holiday_count, synced_at)
+                VALUES (%s, %s, now())
+                ON CONFLICT (ad_year) DO UPDATE SET
+                    holiday_count = EXCLUDED.holiday_count,
+                    synced_at = now()
+                """,
+                (ad_year, len(rows)),
+            )
+
+    return {
+        "ad_year": ad_year,
+        "holidays_saved": len(rows),
+        "source": "neon",
+    }
+
+
+def load_nepse_holidays(ad_year: int) -> tuple[dict[str, list[str]], datetime | None]:
+    """Load NEPSE holidays and last sync time for one AD year from Neon."""
+    with _connect() as conn:
+        sync_row = conn.execute(
+            "SELECT synced_at FROM nepse_holiday_years WHERE ad_year = %s",
+            (ad_year,),
+        ).fetchone()
+        rows = conn.execute(
+            """
+            SELECT holiday_date, description
+            FROM nepse_holidays
+            WHERE ad_year = %s
+            ORDER BY holiday_date ASC, id ASC
+            """,
+            (ad_year,),
+        ).fetchall()
+
+    by_date: dict[str, list[str]] = {}
+    for row in rows:
+        hdate = row["holiday_date"]
+        date_key = hdate.isoformat() if isinstance(hdate, date) else str(hdate)[:10]
+        desc = str(row["description"] or "NEPSE Holiday").strip()
+        existing = by_date.setdefault(date_key, [])
+        if desc and desc not in existing:
+            existing.append(desc)
+
+    synced_at = _parse_datetime(sync_row["synced_at"]) if sync_row else None
+    return by_date, synced_at
+
+
+def get_holiday_year_sync_times(ad_years: list[int]) -> dict[int, datetime]:
+    """Return {ad_year: synced_at} for the requested AD years."""
+    if not ad_years:
+        return {}
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT ad_year, synced_at FROM nepse_holiday_years WHERE ad_year = ANY(%s)",
+            (list(ad_years),),
+        ).fetchall()
+    result: dict[int, datetime] = {}
+    for row in rows:
+        synced_at = _parse_datetime(row.get("synced_at"))
+        if synced_at is not None:
+            result[int(row["ad_year"])] = synced_at
+    return result
+
+
+def sync_nepse_holidays(
+    years: list[int] | None = None,
+    *,
+    force: bool = False,
+    max_age_seconds: int = 12 * 3600,
+    migrate: bool = False,
+) -> dict[str, Any]:
+    """Fetch official NEPSE holidays from nepse_data_api and persist them into Neon."""
+    if migrate:
+        migrate_database()
+    if not database_configured():
+        raise RuntimeError("DATABASE_URL is not configured.")
+
+    current_npt_year = datetime.now(ZoneInfo("Asia/Kathmandu")).year
+    target_years = sorted(
+        {
+            int(y)
+            for y in (
+                years
+                if years is not None
+                else [current_npt_year - 1, current_npt_year, current_npt_year + 1]
+            )
+        }
+    )
+    existing_sync = {} if force else get_holiday_year_sync_times(target_years)
+    now_utc = datetime.now(timezone.utc)
+    years_to_fetch = [
+        yr
+        for yr in target_years
+        if yr not in existing_sync
+        or (now_utc - existing_sync[yr]).total_seconds() >= max_age_seconds
+    ]
+
+    if not years_to_fetch:
+        return {
+            "years_checked": target_years,
+            "years_synced": [],
+            "holidays_saved": 0,
+            "source": "neon",
+        }
+
+    nepse = create_nepse_client(timeout=(5.0, 10.0))
+    years_synced: list[int] = []
+    holidays_saved = 0
+    for yr in years_to_fetch:
+        raw = nepse.get_holiday_list(year=yr)
+        if not isinstance(raw, list):
+            raise RuntimeError(f"Unexpected NEPSE holiday list payload for {yr}.")
+        saved = save_nepse_holidays(yr, raw)
+        years_synced.append(yr)
+        holidays_saved += int(saved["holidays_saved"])
+
+    return {
+        "years_checked": target_years,
+        "years_synced": years_synced,
+        "holidays_saved": holidays_saved,
+        "source": "neon",
+    }
+
+
 def _normalize_fiscal_year(value: str) -> str | None:
     parts = value.strip().replace("/", "-").replace("_", "-").split("-")
     parts = [part.strip() for part in parts if part.strip()]
@@ -807,6 +1097,12 @@ def sync_database(
             total_errors += int(last.get("errors", 0))
             profiles_saved += int(last.get("company_profiles_saved", 0))
 
+        holiday_summary: dict[str, Any] = {}
+        try:
+            holiday_summary = await asyncio.to_thread(sync_nepse_holidays)
+        except Exception as exc:
+            logger.warning("Holiday sync during database sync failed: %s", exc)
+
         return {
             "batches_run": batches_run,
             "total_items": last["total_items"],
@@ -815,6 +1111,7 @@ def sync_database(
             "last_updated": last["last_updated"],
             "errors": total_errors,
             "company_profiles_saved": profiles_saved,
+            "holidays_synced": holiday_summary.get("holidays_saved", 0),
         }
 
     return asyncio.run(_run_sync())
@@ -824,8 +1121,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Initialize or sync the NEPSE Toolkit Neon database.")
     parser.add_argument(
         "command",
-        choices=("migrate", "sync"),
-        help="Apply the database schema or backfill NEPSE announcements into Neon",
+        choices=("migrate", "sync", "holidays"),
+        help="Apply schema, backfill announcements, or sync NEPSE calendar holidays into Neon",
     )
     parser.add_argument(
         "--batch-size",
@@ -840,6 +1137,18 @@ def main() -> None:
         help="Optional maximum number of batches for sync (default: one full pass)",
     )
     parser.add_argument(
+        "--years",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional AD years for `holidays` sync (default: previous, current, next AD year)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-fetching NEPSE holidays even if recently synced",
+    )
+    parser.add_argument(
         "--migrate",
         action="store_true",
         help="Apply schema migrations before running sync",
@@ -852,6 +1161,18 @@ def main() -> None:
         print(f"Database schema is ready (version {SCHEMA_VERSION}).")
         return
 
+    if args.command == "holidays":
+        summary = sync_nepse_holidays(
+            years=args.years,
+            force=args.force,
+            migrate=args.migrate,
+        )
+        print(
+            f"Synced {summary['holidays_saved']} NEPSE holidays for AD year(s) "
+            f"{summary['years_synced'] or 'none (already up to date)'}."
+        )
+        return
+
     summary = sync_database(
         batch_size=args.batch_size,
         max_batches=args.batches,
@@ -860,7 +1181,8 @@ def main() -> None:
     print(
         f"Synced {summary['total_items']} announcement rows across {summary['batches_run']} batch(es) "
         f"({summary['total_companies']} active companies, {summary['company_profiles_saved']} "
-        f"NEPSE company profiles updated, next cursor {summary['next_cursor']})."
+        f"NEPSE company profiles updated, {summary['holidays_synced']} holiday rows synced, "
+        f"next cursor {summary['next_cursor']})."
     )
 
 

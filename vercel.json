@@ -65,6 +65,7 @@
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/home", "destination": "/index.html" },
     { "source": "/announcements", "destination": "/index.html" },
+    { "source": "/calendar", "destination": "/index.html" },
     { "source": "/dividends", "destination": "/index.html" },
     { "source": "/latest-dividends", "destination": "/index.html" },
     { "source": "/company/:symbol", "destination": "/index.html" },

@@ -96,11 +96,12 @@ export function createToolkitController({ navigate }) {
   function getPagePath(pageKey) {
     if (pageKey === "home") return "/";
     if (pageKey === "announcements") return "/announcements";
+    if (pageKey === "calendar") return "/calendar";
     return TAB_PATHS[state.tab] || "/calculator";
   }
 
   function switchPage(pageKey, { updateUrl = true, replace = false } = {}) {
-    const routedPages = ["company"];
+    const routedPages = ["company", "calendar"];
     if (!PAGE_KEYS.includes(pageKey) && !routedPages.includes(pageKey)) return;
     closeRowActionMenu();
     state.page = pageKey;
@@ -207,7 +208,7 @@ export function createToolkitController({ navigate }) {
       switchPage("announcements", { updateUrl, replace });
       return;
     }
-    if (page === "company") {
+    if (page === "company" || page === "calendar") {
       switchPage(page, { updateUrl, replace });
       return;
     }

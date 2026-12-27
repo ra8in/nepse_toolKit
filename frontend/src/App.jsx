@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { Route, Routes, useLocation, useNavigate } from "react-router";
 import AppShell from "./AppShell.jsx";
+import { CalendarPage } from "./pages/CalendarPage.jsx";
 import { CompanyPage } from "./pages/CompanyPage.jsx";
 import { createToolkitController } from "./controller.js";
 import { getRouteView } from "./routes.js";
@@ -28,12 +29,13 @@ function FrontendApp() {
     );
   }, [location.pathname, location.search, location.hash]);
 
-  let companyPage = null;
-  if (route.page === "company") companyPage = <CompanyPage symbol={route.symbol} />;
+  let dynamicPage = null;
+  if (route.page === "company") dynamicPage = <CompanyPage symbol={route.symbol} />;
+  if (route.page === "calendar") dynamicPage = <CalendarPage />;
 
   return (
     <AppShell page={route.page} tab={route.tab}>
-      {companyPage}
+      {dynamicPage}
     </AppShell>
   );
 }

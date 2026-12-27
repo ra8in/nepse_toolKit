@@ -21,11 +21,12 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from api.db import load_local_env_defaults  # noqa: E402
+from api.db import load_local_env_defaults, sync_nepse_holidays  # noqa: E402
 
 load_local_env_defaults()
 
 from api.cache import redis_configured  # noqa: E402
+from api.calendar import build_calendar_month, clear_holiday_cache  # noqa: E402
 from api.calculator import (  # noqa: E402
     AdjustmentRequest,
     AdjustmentResponse,
@@ -323,6 +324,59 @@ def post_averaging(payload: AveragingRequest) -> AveragingResponse:
     return calculate_averaging(payload)
 
 
+@app.get("/api/calendar")
+def get_nepse_calendar(
+    mode: str = "bs",
+    year: int | None = None,
+    month: int | None = None,
+) -> JSONResponse:
+    """Return a BS- or AD-primary NEPSE calendar month with dual dates and official holidays."""
+    try:
+        payload = build_calendar_month(year=year, month=month, mode=mode)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"message": str(exc)},
+            headers={"Cache-Control": "no-store"},
+        )
+    return JSONResponse(
+        status_code=200,
+        content=payload,
+        headers={
+            "Cache-Control": "public, max-age=0, s-maxage=1800, stale-while-revalidate=86400",
+            "Vercel-Cache-Tag": "calendar",
+        },
+    )
+
+
+@app.api_route(
+    "/api/calendar/cron",
+    methods=["GET", "POST"],
+    dependencies=[Depends(verify_cron_secret)],
+)
+async def run_calendar_cron(request: Request) -> JSONResponse:
+    """Scheduled update: sync official NEPSE holidays into Neon and purge calendar cache."""
+    try:
+        result = await asyncio.to_thread(sync_nepse_holidays, force=True)
+        clear_holiday_cache()
+        await _refresh_edge_cache_and_snapshot(
+            ["calendar"],
+            public_origin=_public_origin_from_request(request),
+        )
+        return JSONResponse(status_code=200, content=result)
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "failed", "message": str(exc)},
+        )
+    except Exception:
+        logger.exception("Unexpected error during calendar holiday sync")
+        return JSONResponse(
+            status_code=502,
+            content={"status": "failed", "message": "Calendar holiday sync failed."},
+        )
+
+
 @app.get("/api/dividends")
 async def get_saved_dividends() -> JSONResponse:
     """Return latest saved dividends from Neon."""
@@ -447,13 +501,27 @@ async def post_reload_dividends(
     dependencies=[Depends(verify_cron_secret)],
 )
 async def run_dividends_cron(request: Request) -> JSONResponse:
-    """Scheduled update: fetch latest NEPSE disclosures and persist them in Neon."""
+    """Scheduled update: fetch latest NEPSE disclosures and holidays and persist them in Neon."""
     try:
         result = await dividend_service.run_scheduled_update()
+        holiday_years_synced: list[int] = []
+        try:
+            holiday_sync = await asyncio.to_thread(sync_nepse_holidays)
+            holiday_years_synced = list(holiday_sync.get("years_synced") or [])
+            if holiday_years_synced:
+                clear_holiday_cache()
+            result["holidays_synced"] = holiday_sync.get("holidays_saved", 0)
+        except Exception:
+            logger.warning("Holiday sync during dividends cron failed", exc_info=True)
         await _refresh_edge_cache_and_snapshot(
             ["dividends", "companies"],
             public_origin=_public_origin_from_request(request),
         )
+        if holiday_years_synced:
+            await _refresh_edge_cache_and_snapshot(
+                ["calendar"],
+                public_origin=_public_origin_from_request(request),
+            )
         return JSONResponse(status_code=200, content=_public_dividend_payload(result))
     except DatabaseUnavailableError:
         return JSONResponse(
@@ -480,6 +548,7 @@ FRONTEND_INDEX = FRONTEND_DIST_DIR / "index.html"
 
 @app.get("/home", include_in_schema=False)
 @app.get("/announcements", include_in_schema=False)
+@app.get("/calendar", include_in_schema=False)
 @app.get("/dividends", include_in_schema=False)
 @app.get("/latest-dividends", include_in_schema=False)
 @app.get("/company/{symbol}", include_in_schema=False)

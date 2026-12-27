@@ -2253,3 +2253,716 @@ input.input-error {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ── NEPSE CALENDAR PAGE ─────────────────────────────────────────────────── */
+.cal-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cal-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 14px 18px;
+}
+
+.cal-title-block {
+  min-width: 0;
+}
+
+.cal-heading {
+  margin: 6px 0 3px;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.cal-heading-np {
+  font-size: 1.12rem;
+  font-weight: 600;
+  color: var(--amber);
+}
+
+.cal-sub {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--text-2);
+}
+
+.cal-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.cal-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cal-mode-switch {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  height: 38px;
+  padding: 3px;
+}
+
+.cal-mode-switch .seg-btn {
+  min-width: 40px;
+  min-height: 0;
+  height: 100%;
+  padding: 0 11px;
+  font-size: 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cal-nav-group {
+  display: inline-flex;
+  align-items: stretch;
+  height: 38px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel-alt);
+  overflow: hidden;
+}
+
+.cal-nav-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 0 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.cal-nav-step {
+  min-width: 34px;
+  padding: 0 10px;
+  font-size: 0.95rem;
+  color: var(--text-2);
+}
+
+.cal-nav-today {
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 0 13px;
+}
+
+.cal-nav-btn:hover:not(:disabled) {
+  background: var(--panel-hover);
+  color: var(--green-hover);
+}
+
+.cal-nav-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.cal-select-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cal-select {
+  height: 38px;
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  font-size: 0.84rem;
+  font-weight: 500;
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.cal-select:hover {
+  border-color: var(--green-border);
+}
+
+.cal-select:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+
+.cal-legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.cal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 0.79rem;
+  color: var(--text-2);
+}
+
+.cal-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cal-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+}
+
+.cal-dot-open {
+  background: var(--green);
+}
+
+.cal-dot-holiday {
+  background: var(--red);
+}
+
+.cal-dot-weekend {
+  background: var(--text-3);
+}
+
+.cal-dot-today {
+  background: var(--amber);
+}
+
+.cal-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cal-stat-pill {
+  font-size: 0.76rem;
+  font-family: var(--font-mono);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.cal-stat-pill.cal-stat-open {
+  color: var(--green);
+  border-color: var(--green-border);
+  background: var(--green-soft);
+}
+
+.cal-stat-pill.cal-stat-holiday {
+  color: var(--red);
+  border-color: var(--red-border);
+  background: var(--red-soft);
+}
+
+.cal-banner {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  font-size: 0.85rem;
+}
+
+.cal-banner-error {
+  background: var(--red-soft);
+  border: 1px solid var(--red-border);
+  color: var(--red);
+}
+
+.cal-banner-warn {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: var(--amber);
+}
+
+.cal-grid-wrap {
+  transition: opacity 0.15s ease;
+}
+
+.cal-grid-wrap.is-loading {
+  opacity: 0.6;
+}
+
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.cal-weekday {
+  text-align: center;
+  padding: 8px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cal-weekday.is-weekend .cal-wd-en,
+.cal-weekday.is-weekend .cal-wd-np {
+  color: var(--red);
+}
+
+.cal-wd-np {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cal-wd-en {
+  font-size: 0.7rem;
+  color: var(--text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.cal-cell {
+  min-height: 92px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  font-family: inherit;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cal-cell:hover {
+  background: var(--panel-hover);
+  border-color: var(--border-strong);
+}
+
+.cal-cell.is-selected {
+  border-color: var(--sky);
+  box-shadow: 0 0 0 1px var(--sky);
+}
+
+.cal-cell.is-today {
+  border-color: var(--amber);
+  background: rgba(245, 158, 11, 0.09);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35);
+}
+
+.cal-cell.is-holiday {
+  border-color: var(--red-border);
+  background: rgba(248, 113, 113, 0.06);
+}
+
+.cal-cell.is-weekend:not(.is-holiday) {
+  background: rgba(15, 20, 27, 0.65);
+}
+
+.cal-cell.is-past:not(.is-today) {
+  opacity: 0.72;
+}
+
+.cal-cell-empty {
+  background: transparent;
+  border-color: transparent;
+  cursor: default;
+  pointer-events: none;
+}
+
+.cal-cell-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.cal-bs-np {
+  font-size: 0.75rem;
+  color: var(--text-3);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.cal-ad-date {
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.cal-cell-mid {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 0;
+}
+
+.cal-bs-day {
+  font-size: 1.5rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  line-height: 1.1;
+}
+
+.cal-cell.is-open .cal-bs-day {
+  color: var(--green);
+}
+
+.cal-cell.is-holiday .cal-bs-day,
+.cal-cell.is-weekend .cal-bs-day {
+  color: var(--red);
+}
+
+.cal-cell.is-today .cal-bs-day {
+  color: var(--amber);
+}
+
+.cal-cell-foot {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  min-height: 18px;
+}
+
+.cal-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  font-size: 0.67rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.cal-badge-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cal-badge-dot {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.cal-badge-open {
+  color: var(--green);
+  background: var(--green-soft);
+}
+
+.cal-badge-open .cal-badge-dot {
+  background: var(--green);
+}
+
+.cal-badge-weekend {
+  color: var(--text-3);
+  background: rgba(100, 116, 139, 0.14);
+}
+
+.cal-badge-weekend .cal-badge-dot {
+  background: var(--text-3);
+}
+
+.cal-badge-holiday {
+  color: var(--red);
+  background: var(--red-soft);
+}
+
+.cal-badge-holiday .cal-badge-dot {
+  background: var(--red);
+}
+
+.cal-detail-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--panel-alt);
+  border: 1px solid var(--border-strong);
+  font-size: 0.86rem;
+}
+
+.cal-detail-dates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cal-detail-sep {
+  color: var(--text-3);
+}
+
+.cal-detail-ad {
+  font-family: var(--font-mono);
+  color: var(--text-2);
+}
+
+.cal-status-chip {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.cal-status-chip.is-open {
+  color: var(--green);
+  background: var(--green-soft);
+  border: 1px solid var(--green-border);
+}
+
+.cal-status-chip.is-closed {
+  color: var(--red);
+  background: var(--red-soft);
+  border: 1px solid var(--red-border);
+}
+
+.cal-holidays-card {
+  margin-top: 16px;
+}
+
+.cal-holidays-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.cal-holidays-head h3 {
+  margin: 0;
+  font-size: 1.02rem;
+}
+
+.cal-holidays-count {
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cal-holidays-empty {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 0.88rem;
+}
+
+.cal-holidays-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cal-holiday-row {
+  display: grid;
+  grid-template-columns: 160px 150px 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  font-size: 0.86rem;
+}
+
+.cal-holiday-primary,
+.cal-holiday-secondary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cal-holiday-day {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cal-holiday-secondary {
+  font-size: 0.82rem;
+  color: var(--text-2);
+}
+
+.cal-holiday-mono {
+  font-family: var(--font-mono);
+}
+
+.cal-holiday-sub {
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  color: var(--text-3);
+}
+
+.cal-holiday-name {
+  color: var(--red);
+  font-weight: 500;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cal-holiday-tag {
+  font-size: 0.72rem;
+  color: var(--text-3);
+  background: rgba(100, 116, 139, 0.14);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+@media (max-width: 860px) {
+  .cal-topbar {
+    align-items: stretch;
+  }
+
+  .cal-controls {
+    width: 100%;
+    justify-content: space-between;
+  }
+}
+
+@media (max-width: 640px) {
+  .cal-shell {
+    padding: 14px 10px;
+  }
+
+  .cal-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cal-controls-row {
+    justify-content: space-between;
+  }
+
+  .cal-nav-group {
+    flex: 1;
+    justify-content: space-between;
+  }
+
+  .cal-nav-today {
+    flex: 1;
+  }
+
+  .cal-select-group {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .cal-select {
+    width: 100%;
+  }
+
+  .cal-weekdays,
+  .cal-grid {
+    gap: 4px;
+  }
+
+  .cal-weekday {
+    padding: 6px 2px;
+  }
+
+  .cal-wd-np {
+    font-size: 0.72rem;
+  }
+
+  .cal-wd-en {
+    font-size: 0.64rem;
+  }
+
+  .cal-cell {
+    min-height: 66px;
+    padding: 6px 4px 5px;
+    border-radius: var(--radius-sm);
+  }
+
+  .cal-bs-np {
+    font-size: 0.64rem;
+  }
+
+  .cal-ad-date {
+    font-size: 0.64rem;
+  }
+
+  .cal-sec-mon {
+    display: none;
+  }
+
+  .cal-bs-day {
+    font-size: 1.18rem;
+  }
+
+  .cal-cell-foot {
+    min-height: 10px;
+  }
+
+  .cal-badge {
+    padding: 0;
+    background: transparent;
+  }
+
+  .cal-badge-text {
+    display: none;
+  }
+
+  .cal-badge-dot {
+    display: inline-block;
+  }
+
+  .cal-badge-holiday .cal-badge-dot {
+    width: 14px;
+    height: 4px;
+  }
+
+  .cal-holiday-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}

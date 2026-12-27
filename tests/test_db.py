@@ -88,6 +88,13 @@ class _FakeCursor:
             self._rows = []
         elif normalized.startswith("SELECT GREATEST"):
             self._rows = [{"remaining": self.state.get("remaining_cooldown", 0)}]
+        elif normalized.startswith("SELECT synced_at FROM nepse_holiday_years"):
+            synced_at = self.state.get("holiday_synced_at")
+            self._rows = [{"synced_at": synced_at}] if synced_at is not None else []
+        elif normalized.startswith("SELECT holiday_date, description FROM nepse_holidays"):
+            self._rows = list(self.state.get("selected_holidays", []))
+        elif normalized.startswith("SELECT ad_year, synced_at FROM nepse_holiday_years"):
+            self._rows = list(self.state.get("holiday_year_sync_rows", []))
         else:
             self._rows = []
 
@@ -170,6 +177,8 @@ def test_migrate_database_runs_schema_with_direct_connection(monkeypatch):
     assert state["connect_kwargs"] == [{"prefer_direct": True}]
     assert any("CREATE TABLE IF NOT EXISTS companies" in sql and "DEFAULT 100" not in sql for sql, _ in state["queries"])
     assert any("CREATE TABLE IF NOT EXISTS corporate_actions" in sql for sql, _ in state["queries"])
+    assert any("CREATE TABLE IF NOT EXISTS nepse_holidays" in sql for sql, _ in state["queries"])
+    assert any("CREATE TABLE IF NOT EXISTS nepse_holiday_years" in sql for sql, _ in state["queries"])
     assert any("INSERT INTO schema_migrations" in sql for sql, _ in state["queries"])
 
 
@@ -461,12 +470,14 @@ def test_sync_database_runs_full_pass_across_batches(monkeypatch):
         }
 
     monkeypatch.setattr(DividendService, "run_scheduled_update", fake_run_scheduled_update)
+    monkeypatch.setattr(db, "sync_nepse_holidays", lambda: {"holidays_saved": 41, "years_synced": [2026]})
     summary = db.sync_database(batch_size=50)
     # ceil(120 / 50) == 3 batches
     assert calls == [50, 50, 50]
     assert summary["batches_run"] == 3
     assert summary["total_items"] == 15
     assert summary["total_companies"] == 120
+    assert summary["holidays_synced"] == 41
 
 
 def test_resolve_face_value_prefers_explicit_then_fallback():
@@ -577,3 +588,68 @@ def test_save_snapshot_persists_zero_percent_dividend_row(monkeypatch):
     assert action_params[4] == Decimal("0.0")
     assert action_params[5] == Decimal("0.0")
     assert action_params[7] is None
+
+
+def test_save_and_load_nepse_holidays(monkeypatch):
+    state = _patch_fake_db(monkeypatch)
+    saved = db.save_nepse_holidays(
+        2026,
+        [
+            {"id": 10, "holidayDate": "2026-12-25", "holidayDescription": "Christmas Day"},
+            {"id": 10, "holidayDate": "2026-12-25", "holidayDescription": "Christmas Day"},
+            {"id": 11, "holidayDate": "2026-12-30", "holidayDescription": "Tamu Lhosar"},
+            {"id": 99, "holidayDate": "2027-01-11", "holidayDescription": "Prithvi Jayanti"},
+        ],
+    )
+    assert saved["ad_year"] == 2026
+    assert saved["holidays_saved"] == 2
+    assert saved["source"] == "neon"
+    assert any("INSERT INTO nepse_holidays" in sql for sql, _ in state["queries"])
+    assert any("DELETE FROM nepse_holidays" in sql for sql, _ in state["queries"])
+    assert any("INSERT INTO nepse_holiday_years" in sql for sql, _ in state["queries"])
+
+    state["holiday_synced_at"] = dt.datetime(2026, 12, 25, 6, 0, tzinfo=dt.timezone.utc)
+    state["selected_holidays"] = [
+        {"holiday_date": dt.date(2026, 12, 25), "description": "Christmas Day"},
+        {"holiday_date": dt.date(2026, 12, 30), "description": "Tamu Lhosar"},
+    ]
+    by_date, synced_at = db.load_nepse_holidays(2026)
+    assert synced_at == dt.datetime(2026, 12, 25, 6, 0, tzinfo=dt.timezone.utc)
+    assert by_date == {
+        "2026-12-25": ["Christmas Day"],
+        "2026-12-30": ["Tamu Lhosar"],
+    }
+
+
+def test_save_snapshot_cleans_cross_fy_duplicate_on_same_book_close(monkeypatch):
+    state = _patch_fake_db(monkeypatch)
+    db.save_dividend_snapshot(
+        {
+            "last_updated": "2026-12-27T06:00:00+00:00",
+            "batch_cursor": 0,
+            "total_companies": 281,
+            "items": [
+                {
+                    "symbol": "MSHL",
+                    "company_name": "Mid Solu Hydropower Limited",
+                    "fiscal_year": "2082-2083",
+                    "bonus_percent": 15.0,
+                    "cash_percent": 0.789,
+                    "right_percent": 0.0,
+                    "book_close_date": "2026-12-29",
+                    "last_trading_day": "2026-12-28",
+                    "announcement_date": "2026-12-11",
+                    "status": "agm_notice",
+                    "source_kind": "agm",
+                }
+            ],
+        },
+        update_cursor=False,
+    )
+    delete_sql = next(
+        sql for sql, _ in state["queries"] if "DELETE FROM corporate_actions AS ca" in sql
+    )
+    assert "ca.dedup_key <> v.dedup_key" in delete_sql
+    assert "ca.book_close_date = v.book_close_date" in delete_sql
+    assert "ABS(COALESCE(ca.bonus_percent, 0) - COALESCE(v.bonus_percent, 0)) <= 0.02" in delete_sql
+

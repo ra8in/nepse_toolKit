@@ -141,10 +141,17 @@ def test_smart_bs_dates_book_close_validation_and_last_trading_day():
     # Reject historical book close older than announcement date
     assert parse_and_validate_book_close("2025-12-01", "2026-12-06") is None
 
-    # 2026-12-13 is Sunday -> Friday (11) & Saturday (12) closed -> Thursday 2026-12-10
-    assert calculate_last_trading_day("2026-12-13") == "2026-12-10"
+    # 2026-12-13 is Sunday -> Saturday (12) & Sunday (13) closed -> Friday 2026-12-11
+    assert calculate_last_trading_day("2026-12-13", holidays=set()) == "2026-12-11"
+    # If Friday (2026-12-11) is also a NEPSE holiday, last trading day skips back to Thursday 2026-12-10
+    assert calculate_last_trading_day("2026-12-13", holidays={"2026-12-11"}) == "2026-12-10"
+    # Consecutive holidays + Sat/Sun: 2026-12-28 (Mon) skips 27 (Sun), 26 (Sat), 25 (Christmas), 24 (Udhauli) -> 2026-12-23 (Wed)
+    assert (
+        calculate_last_trading_day("2026-12-28", holidays={"2026-12-24", "2026-12-25"})
+        == "2026-12-23"
+    )
     # 2026-12-15 is Tuesday -> previous day 2026-12-14 is Monday (trading day)
-    assert calculate_last_trading_day("2026-12-15") == "2026-12-14"
+    assert calculate_last_trading_day("2026-12-15", holidays=set()) == "2026-12-14"
 
 
 def test_unl_per_share_and_company_news_right_book_close():
@@ -1651,3 +1658,283 @@ def test_upstash_redis_snapshot_cache_and_immediate_updates(
     assert fallback.status_code == 200
     assert fallback.json()["items"][0]["symbol"] == "TESTCO"
     assert neon_reads["snapshot"] == neon_reads_before_new_user["snapshot"] + 1
+
+
+def test_merge_deduplicates_mshl_sahas_and_rounding_duplicates():
+    # MSHL: 2082-2083 dividend + 5th AGM call + 2083-2084 AGM Newspaper Notice on same book close -> single 2082-2083 row
+    mshl_records = [
+        {
+            "symbol": "MSHL",
+            "company_name": "Mid Solu Hydropower Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 15.0,
+            "cash_percent": 0.789,
+            "right_percent": 0.0,
+            "book_close_date": None,
+            "announcement_date": "2026-09-21",
+            "status": "proposed",
+            "status_label": "Proposed",
+            "source_kind": "dividend",
+        },
+        {
+            "symbol": "MSHL",
+            "company_name": "Mid Solu Hydropower Limited",
+            "fiscal_year": "2083-2084",
+            "bonus_percent": 15.0,
+            "cash_percent": 0.789,
+            "right_percent": 0.0,
+            "book_close_date": "2026-12-29",
+            "announcement_date": "2026-12-11",
+            "announcement_time": "14:38",
+            "status": "agm_notice",
+            "status_label": "AGM Notice",
+            "source_kind": "agm",
+        },
+        {
+            "symbol": "MSHL",
+            "company_name": "Mid Solu Hydropower Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 15.0,
+            "cash_percent": 0.789,
+            "right_percent": 0.0,
+            "book_close_date": "2026-12-29",
+            "announcement_date": "2026-12-11",
+            "announcement_time": "10:51",
+            "status": "agm_notice",
+            "status_label": "AGM Notice",
+            "source_kind": "agm",
+        },
+    ]
+    merged_mshl = merge_announcements([], mshl_records, holidays=set())
+    assert len(merged_mshl) == 1
+    assert merged_mshl[0]["fiscal_year"] == "2082-2083"
+    assert merged_mshl[0]["book_close_date"] == "2026-12-29"
+    assert merged_mshl[0]["last_trading_day"] == "2026-12-28"
+    assert merged_mshl[0]["status"] == "agm_notice"
+
+    # SAHAS: 2082-2083 dividend/AGM + FY-less Book Close notice that adds 100% right -> single merged 2082-2083 entry
+    sahas_records = [
+        {
+            "symbol": "SAHAS",
+            "company_name": "Sahas Urja Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 23.75,
+            "cash_percent": 1.25,
+            "right_percent": 0.0,
+            "book_close_date": "2027-01-01",
+            "announcement_date": "2026-12-22",
+            "announcement_time": "19:20",
+            "status": "agm_notice",
+            "status_label": "AGM Notice",
+            "source_kind": "agm",
+        },
+        {
+            "symbol": "SAHAS",
+            "company_name": "Sahas Urja Limited",
+            "fiscal_year": None,
+            "bonus_percent": 23.75,
+            "cash_percent": 1.25,
+            "right_percent": 100.0,
+            "book_close_date": "2027-01-01",
+            "announcement_date": "2026-12-22",
+            "announcement_time": "18:31",
+            "status": "proposed",
+            "status_label": "Proposed",
+            "source_kind": "company_news",
+        },
+    ]
+    merged_sahas = merge_announcements([], sahas_records, holidays=set())
+    assert len(merged_sahas) == 1
+    assert merged_sahas[0]["fiscal_year"] == "2082-2083"
+    assert merged_sahas[0]["bonus_percent"] == 23.75
+    assert merged_sahas[0]["cash_percent"] == 1.25
+    assert merged_sahas[0]["right_percent"] == 100.0
+
+    # Rounding tolerance (SMPDA 0.21 vs 0.2105) + NIL right-only absorption when dividend already exists in same FY
+    other_records = [
+        {
+            "symbol": "SMPDA",
+            "company_name": "Sampada Laghubitta",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 4.0,
+            "cash_percent": 0.21,
+            "right_percent": 0.0,
+            "book_close_date": None,
+            "announcement_date": "2026-11-19",
+            "status": "proposed",
+            "status_label": "Proposed",
+            "source_kind": "dividend",
+        },
+        {
+            "symbol": "SMPDA",
+            "company_name": "Sampada Laghubitta",
+            "fiscal_year": None,
+            "bonus_percent": 4.0,
+            "cash_percent": 0.2105,
+            "right_percent": 0.0,
+            "book_close_date": "2027-01-06",
+            "announcement_date": "2026-12-11",
+            "status": "proposed",
+            "status_label": "Proposed",
+            "source_kind": "company_news",
+        },
+        {
+            "symbol": "NIL",
+            "company_name": "Neco Insurance Limited",
+            "fiscal_year": "2080-2081",
+            "bonus_percent": 7.0,
+            "cash_percent": 0.3684,
+            "right_percent": 0.0,
+            "book_close_date": "2025-05-13",
+            "announcement_date": "2025-05-11",
+            "status": "approved",
+            "status_label": "Approved",
+            "source_kind": "dividend",
+        },
+        {
+            "symbol": "NIL",
+            "company_name": "Neco Insurance Limited",
+            "fiscal_year": "2080-2081",
+            "bonus_percent": 0.0,
+            "cash_percent": 0.0,
+            "right_percent": 25.0,
+            "book_close_date": None,
+            "announcement_date": "2025-01-28",
+            "status": "approved",
+            "status_label": "Approved",
+            "source_kind": "corporate_action",
+        },
+        {
+            "symbol": "NIL",
+            "company_name": "Neco Insurance Limited",
+            "fiscal_year": None,
+            "bonus_percent": 0.0,
+            "cash_percent": 0.0,
+            "right_percent": 25.0,
+            "book_close_date": "2025-01-31",
+            "announcement_date": "2025-01-19",
+            "status": "proposed",
+            "status_label": "Proposed",
+            "source_kind": "company_news",
+        },
+    ]
+    merged_other = merge_announcements([], other_records, holidays=set())
+    smpda_rows = [r for r in merged_other if r["symbol"] == "SMPDA"]
+    nil_rows = [r for r in merged_other if r["symbol"] == "NIL"]
+    assert len(smpda_rows) == 1
+    assert smpda_rows[0]["fiscal_year"] == "2082-2083"
+    assert smpda_rows[0]["book_close_date"] == "2027-01-06"
+    assert len(nil_rows) == 2
+    assert all(r["fiscal_year"] == "2080-2081" for r in nil_rows)
+
+
+def test_resolve_book_close_require_symbol_match_blocks_cross_symbol_leakage():
+    records = [
+        {
+            "symbol": "SMH",
+            "company_name": "Supermai Hydropower Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 14.0,
+            "cash_percent": 4.421,
+            "right_percent": 0.0,
+            "book_close_date": None,
+            "announcement_date": "2026-11-08",
+        }
+    ]
+    global_disclosures = [
+        {
+            "newsHeadline": "नवौँ वार्षिक साधारण सभा",
+            "newsBody": "Annual General Meeting of UNLISTED\nBook Close Date: 2027-01-05",
+            "addedDate": "2026-12-23T10:00:00",
+        }
+    ]
+    resolve_book_close_from_news(
+        records, global_disclosures, require_symbol_match=True, holidays=set()
+    )
+    assert records[0]["book_close_date"] is None
+
+
+def test_reload_times_out_cleanly_instead_of_hanging(isolated_dividend_service, monkeypatch):
+    import asyncio as _asyncio
+
+    _, fetcher, _ = isolated_dividend_service
+    monkeypatch.setattr("api.dividends.LIVE_FETCH_TIMEOUT_SECONDS", 0.05)
+
+    async def hanging_disclosures():
+        await _asyncio.sleep(2.0)
+        return [], {}, {}, [], {}, {}, [], 0
+
+    monkeypatch.setattr(fetcher, "fetch_disclosures", hanging_disclosures)
+    res = client.post("/api/dividends/reload", json={})
+    assert res.status_code == 502
+    assert "Could not refresh announcements right now" in res.json()["message"]
+
+
+def test_merge_consolidates_existing_db_cross_fy_duplicates():
+    # Even if stale duplicate MSHL rows already exist in Neon, merge_announcements collapses them
+    # into the canonical completed FY and refreshes last_trading_day for holidays/Sat-Sun.
+    existing_rows = [
+        {
+            "symbol": "MSHL",
+            "company_name": "Mid Solu Hydropower Limited",
+            "fiscal_year": "2083-2084",
+            "bonus_percent": 15.0,
+            "cash_percent": 0.789,
+            "right_percent": 0.0,
+            "book_close_date": "2026-12-29",
+            "last_trading_day": "2026-12-28",
+            "announcement_date": "2026-12-11",
+            "announcement_time": "14:38",
+            "status": "agm_notice",
+            "status_label": "AGM Notice",
+            "source_kind": "agm",
+        },
+        {
+            "symbol": "MSHL",
+            "company_name": "Mid Solu Hydropower Limited",
+            "fiscal_year": "2082-2083",
+            "bonus_percent": 15.0,
+            "cash_percent": 0.789,
+            "right_percent": 0.0,
+            "book_close_date": "2026-12-29",
+            "last_trading_day": "2026-12-28",
+            "announcement_date": "2026-12-11",
+            "announcement_time": "10:51",
+            "status": "agm_notice",
+            "status_label": "AGM Notice",
+            "source_kind": "agm",
+        },
+    ]
+    merged = merge_announcements(existing_rows, [], holidays=set())
+    assert len(merged) == 1
+    assert merged[0]["fiscal_year"] == "2082-2083"
+    assert merged[0]["book_close_date"] == "2026-12-29"
+    assert merged[0]["last_trading_day"] == "2026-12-28"
+
+
+def test_create_nepse_client_injects_default_http_timeout(monkeypatch):
+    from api.db import create_nepse_client
+    import nepse_data_api
+
+    observed: list[tuple[str, str, object]] = []
+
+    def fake_session_request(self, method, url, **kwargs):
+        observed.append((method, url, kwargs.get("timeout")))
+        return object()
+
+    def fake_authenticate(self):
+        self.session.request("GET", "https://example.invalid/token")
+
+    monkeypatch.setattr("requests.Session.request", fake_session_request)
+    monkeypatch.setattr(nepse_data_api.Nepse, "authenticate", fake_authenticate)
+
+    nepse_client = create_nepse_client(enable_cache=False)
+    nepse_client.session.request("POST", "https://example.invalid/data")
+    nepse_client.session.request("GET", "https://example.invalid/custom", timeout=2.5)
+
+    assert observed == [
+        ("GET", "https://example.invalid/token", (5.0, 10.0)),
+        ("POST", "https://example.invalid/data", (5.0, 10.0)),
+        ("GET", "https://example.invalid/custom", 2.5),
+    ]
+
