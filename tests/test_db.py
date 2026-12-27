@@ -95,6 +95,34 @@ class _FakeCursor:
             self._rows = list(self.state.get("selected_holidays", []))
         elif normalized.startswith("SELECT ad_year, synced_at FROM nepse_holiday_years"):
             self._rows = list(self.state.get("holiday_year_sync_rows", []))
+        elif normalized.startswith("INSERT INTO market_indices "):
+            cols_match = re.search(r"INSERT INTO market_indices \(([^)]+)\)\s+VALUES", normalized)
+            assert cols_match is not None
+            col_count = len([c.strip() for c in cols_match.group(1).split(",") if c.strip()])
+            row_groups = re.findall(r"\((?:%s(?:,\s*%s)*)\)", normalized)
+            assert row_groups, "Expected bulk market_indices VALUES tuples"
+            for group in row_groups:
+                assert group.count("%s") == col_count
+            assert len(params) == col_count * len(row_groups)
+            rows = []
+            index_map = self.state.setdefault("market_index_ids", {})
+            for idx in range(0, len(params), col_count):
+                nepse_id = params[idx]
+                db_id = index_map.setdefault(nepse_id, len(index_map) + 1)
+                rows.append({"id": db_id, "nepse_index_id": nepse_id})
+            self._rows = rows
+        elif normalized.startswith("INSERT INTO index_history "):
+            cols_match = re.search(r"INSERT INTO index_history \(([^)]+)\)\s+VALUES", normalized)
+            assert cols_match is not None
+            col_count = len([c.strip() for c in cols_match.group(1).split(",") if c.strip()])
+            row_groups = re.findall(r"\((?:%s(?:,\s*%s)*)\)", normalized)
+            assert row_groups, "Expected bulk index_history VALUES tuples"
+            assert len(params) == col_count * len(row_groups)
+            self._rows = []
+        elif normalized.startswith("SELECT mi.id, mi.nepse_index_id"):
+            self._rows = list(self.state.get("selected_market_indices", []))
+        elif normalized.startswith("SELECT mi.nepse_index_id, mi.name"):
+            self._rows = list(self.state.get("selected_index_history", []))
         else:
             self._rows = []
 
@@ -652,4 +680,140 @@ def test_save_snapshot_cleans_cross_fy_duplicate_on_same_book_close(monkeypatch)
     assert "ca.dedup_key <> v.dedup_key" in delete_sql
     assert "ca.book_close_date = v.book_close_date" in delete_sql
     assert "ABS(COALESCE(ca.bonus_percent, 0) - COALESCE(v.bonus_percent, 0)) <= 0.02" in delete_sql
+
+
+def test_save_and_load_market_indices_and_history(monkeypatch):
+    state = _patch_fake_db(monkeypatch)
+    saved = db.save_index_history(
+        {
+            58: [
+                {
+                    "id": 70445,
+                    "businessDate": "2026-12-23",
+                    "openIndex": 2566.35,
+                    "highIndex": 2579.54,
+                    "lowIndex": 2564.76,
+                    "closingIndex": 2573.58,
+                    "absChange": 4.82,
+                    "percentageChange": 0.18,
+                    "turnoverValue": 4248900271.4,
+                    "turnoverVolume": 11749406,
+                    "totalTransaction": 41613,
+                    "fiftyTwoWeekHigh": 2960.4,
+                    "fiftyTwoWeekLow": 2513.42,
+                },
+                {
+                    "id": 70445,
+                    "businessDate": "2026-12-23",
+                    "closingIndex": 2573.58,
+                },
+            ],
+            51: [
+                {
+                    "id": 70438,
+                    "businessDate": "2026-12-23",
+                    "openIndex": 1610.44,
+                    "highIndex": 1637.92,
+                    "lowIndex": 1610.44,
+                    "closingIndex": 1637.79,
+                    "turnoverVolume": 5691594,
+                }
+            ],
+        }
+    )
+    assert saved == {"indices_saved": 2, "rows_saved": 2}
+    assert any("INSERT INTO market_indices" in sql for sql, _ in state["queries"])
+    assert any("INSERT INTO index_history" in sql for sql, _ in state["queries"])
+
+    state["selected_market_indices"] = [
+        {
+            "id": 1,
+            "nepse_index_id": 58,
+            "name": "NEPSE Index",
+            "slug": "nepse-index",
+            "category": "index",
+            "is_active": True,
+            "latest_date": dt.date(2026, 12, 23),
+            "history_count": 231,
+        }
+    ]
+    indices = db.load_market_indices()
+    assert indices == [
+        {
+            "nepse_index_id": 58,
+            "name": "NEPSE Index",
+            "slug": "nepse-index",
+            "category": "index",
+            "latest_date": "2026-12-23",
+            "history_count": 231,
+        }
+    ]
+
+    state["selected_index_history"] = [
+        {
+            "nepse_index_id": 58,
+            "name": "NEPSE Index",
+            "slug": "nepse-index",
+            "category": "index",
+            "business_date": dt.date(2026, 12, 23),
+            "open": Decimal("2566.35"),
+            "open_index": Decimal("2566.35"),
+            "high_index": Decimal("2579.54"),
+            "low_index": Decimal("2564.76"),
+            "close_index": Decimal("2573.58"),
+            "abs_change": Decimal("4.82"),
+            "percent_change": Decimal("0.18"),
+            "turnover_value": Decimal("4248900271.40"),
+            "turnover_volume": 11749406,
+            "total_transaction": 41613,
+            "week_52_high": Decimal("2960.40"),
+            "week_52_low": Decimal("2513.42"),
+        }
+    ]
+    history = db.load_index_history(58, start_date="2026-12-01", limit=10)
+    assert len(history) == 1
+    assert history[0]["business_date"] == "2026-12-23"
+    assert history[0]["open"] == 2566.35
+    assert history[0]["high"] == 2579.54
+    assert history[0]["low"] == 2564.76
+    assert history[0]["close"] == 2573.58
+    assert history[0]["volume"] == 11749406
+    assert history[0]["transactions"] == 41613
+
+
+def test_sync_nepse_indices_fetches_and_persists(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://fake")
+    _patch_fake_db(monkeypatch)
+    calls: list[tuple[int, str | None]] = []
+
+    class _FakeNepse:
+        def get_nepse_index(self):
+            return [{"id": 58, "index": "NEPSE Index"}]
+
+        def get_sub_indices(self):
+            return [{"id": 51, "index": "Banking SubIndex"}]
+
+        def get_index_history(self, index_id, *, start_date=None, end_date=None, size=500, limit=0, use_cache=False):
+            calls.append((index_id, start_date))
+            return [
+                {
+                    "id": 1000 + index_id,
+                    "businessDate": "2026-12-23",
+                    "openIndex": 100.0,
+                    "highIndex": 110.0,
+                    "lowIndex": 95.0,
+                    "closingIndex": 105.0,
+                    "turnoverVolume": 50000,
+                }
+            ]
+
+    summary = db.sync_nepse_indices(index_ids=[58, 51], start_date="2026-01-01", nepse_client=_FakeNepse())
+    assert summary == {
+        "indices_checked": 2,
+        "indices_saved": 2,
+        "rows_saved": 2,
+        "errors": [],
+        "source": "neon",
+    }
+    assert sorted(calls) == [(51, "2026-01-01"), (58, "2026-01-01")]
 

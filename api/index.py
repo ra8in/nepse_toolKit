@@ -26,7 +26,12 @@ from api.db import load_local_env_defaults, sync_nepse_holidays  # noqa: E402
 load_local_env_defaults()
 
 from api.cache import redis_configured  # noqa: E402
-from api.calendar import build_calendar_month, clear_holiday_cache  # noqa: E402
+from api.calendar import (  # noqa: E402
+    build_calendar_month,
+    clear_holiday_cache,
+    clear_index_history_cache,
+    sync_nepse_indices_if_due,
+)
 from api.calculator import (  # noqa: E402
     AdjustmentRequest,
     AdjustmentResponse,
@@ -45,6 +50,7 @@ from api.calculator import (  # noqa: E402
 from api.dividends import (  # noqa: E402
     DatabaseUnavailableError,
     DividendService,
+    LIVE_FETCH_TIMEOUT_SECONDS,
     ReloadCooldownError,
 )
 
@@ -377,6 +383,46 @@ async def run_calendar_cron(request: Request) -> JSONResponse:
         )
 
 
+@app.api_route(
+    "/api/indices/cron",
+    methods=["GET", "POST"],
+    dependencies=[Depends(verify_cron_secret)],
+)
+async def run_indices_cron(
+    request: Request,
+    force: bool = False,
+) -> JSONResponse:
+    """Scheduled update: sync recent NEPSE index OHLCV rows after 3:05 PM NPT on trading days."""
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(
+                sync_nepse_indices_if_due,
+                force=force,
+                require_after_close=True,
+                use_live_holidays=True,
+            ),
+            timeout=LIVE_FETCH_TIMEOUT_SECONDS,
+        )
+        if result.get("synced"):
+            clear_index_history_cache()
+            await _refresh_edge_cache_and_snapshot(
+                ["calendar"],
+                public_origin=_public_origin_from_request(request),
+            )
+        return JSONResponse(status_code=200, content=result)
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "failed", "message": str(exc)},
+        )
+    except Exception:
+        logger.exception("Unexpected error during NEPSE index sync")
+        return JSONResponse(
+            status_code=502,
+            content={"status": "failed", "message": "NEPSE index sync failed."},
+        )
+
+
 @app.get("/api/dividends")
 async def get_saved_dividends() -> JSONResponse:
     """Return latest saved dividends from Neon."""
@@ -459,6 +505,25 @@ async def post_reload_dividends(
                 tags,
                 public_origin=_public_origin_from_request(request),
             )
+        # Also run daily NEPSE index sync once per trading day after 3:05 PM NPT.
+        try:
+            indices_sync = await asyncio.wait_for(
+                asyncio.to_thread(
+                    sync_nepse_indices_if_due,
+                    require_after_close=True,
+                    use_live_holidays=False,
+                ),
+                timeout=LIVE_FETCH_TIMEOUT_SECONDS,
+            )
+            if indices_sync.get("synced"):
+                clear_index_history_cache()
+                await _refresh_edge_cache_and_snapshot(
+                    ["calendar"],
+                    public_origin=_public_origin_from_request(request),
+                )
+            data["indices_sync"] = indices_sync
+        except Exception:
+            logger.warning("NEPSE index sync during Check Updates failed", exc_info=True)
         return JSONResponse(
             status_code=200,
             content=_public_dividend_payload(data),

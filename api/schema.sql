@@ -209,3 +209,40 @@ CREATE TABLE IF NOT EXISTS nepse_holiday_years (
     holiday_count INTEGER NOT NULL DEFAULT 0,
     synced_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS market_indices (
+    id BIGSERIAL PRIMARY KEY,
+    nepse_index_id INTEGER NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    slug VARCHAR(64) NOT NULL UNIQUE,
+    category VARCHAR(16) NOT NULL CHECK (category IN ('index', 'sub_index')),
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS index_history (
+    id BIGSERIAL PRIMARY KEY,
+    index_id BIGINT NOT NULL REFERENCES market_indices(id) ON DELETE CASCADE,
+    business_date DATE NOT NULL,
+    open_index NUMERIC(14,4),
+    high_index NUMERIC(14,4),
+    low_index NUMERIC(14,4),
+    close_index NUMERIC(14,4),
+    abs_change NUMERIC(14,4),
+    percent_change NUMERIC(10,4),
+    turnover_value NUMERIC(22,2),
+    turnover_volume BIGINT,
+    total_transaction INTEGER,
+    week_52_high NUMERIC(14,4),
+    week_52_low NUMERIC(14,4),
+    nepse_history_id BIGINT,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (index_id, business_date)
+);
+
+CREATE INDEX IF NOT EXISTS index_history_date_idx
+    ON index_history (business_date DESC);
+
+CREATE INDEX IF NOT EXISTS index_history_index_date_idx
+    ON index_history (index_id, business_date DESC);

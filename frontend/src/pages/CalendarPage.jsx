@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 const BS_MONTHS = [
   "Baisakh",
@@ -40,8 +40,10 @@ const WEEKDAYS = [
   { en: "Sat", np: "शनि", weekend: true },
 ];
 
-const BS_YEAR_OPTIONS = Array.from({ length: 16 }, (_, idx) => 2075 + idx);
-const AD_YEAR_OPTIONS = Array.from({ length: 18 }, (_, idx) => 2018 + idx);
+const MIN_BS_YEAR = 2083;
+const MIN_AD_YEAR = 2026;
+const BS_YEAR_OPTIONS = Array.from({ length: 8 }, (_, idx) => MIN_BS_YEAR + idx);
+const AD_YEAR_OPTIONS = Array.from({ length: 8 }, (_, idx) => MIN_AD_YEAR + idx);
 
 function getSecondaryDateParts(day, index, isAdMode) {
   if (isAdMode) {
@@ -60,6 +62,145 @@ function getDayStatusLabel(day) {
   if (day.holiday_name) return "NEPSE Holiday";
   if (day.is_weekend) return "Weekend Closed";
   return "Market Open";
+}
+
+function getNepseDirection(nepse) {
+  if (!nepse) return null;
+  const val = nepse.change ?? nepse.percent_change;
+  if (val === null || val === undefined) return null;
+  if (val > 0) return "up";
+  if (val < 0) return "down";
+  return "flat";
+}
+
+function formatSigned(value, digits = 2) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return null;
+  }
+  const num = Number(value);
+  const prefix = num > 0 ? "+" : "";
+  return `${prefix}${num.toFixed(digits)}`;
+}
+
+function formatNumber(value, digits = 2) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "—";
+  }
+  return Number(value).toLocaleString("en-US", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+function formatCompactVolume(value) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "—";
+  }
+  return Number(value).toLocaleString("en-US");
+}
+
+function CalDropdown({ label, value, options, onChange, align = "left", className = "" }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    function handlePointerDown(event) {
+      if (rootRef.current && !rootRef.current.contains(event.target)) {
+        setOpen(false);
+      }
+    }
+    function handleKeyDown(event) {
+      if (event.key === "Escape") setOpen(false);
+    }
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  const active = options.find((opt) => opt.value === value) || options[0];
+
+  return (
+    <div
+      ref={rootRef}
+      className={`cal-dd${open ? " is-open" : ""}${className ? ` ${className}` : ""}`}
+    >
+      <button
+        type="button"
+        className="cal-dd-trigger"
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className="cal-dd-value">{active?.label}</span>
+        <svg
+          className="cal-dd-chevron"
+          width="14"
+          height="14"
+          viewBox="0 0 20 20"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M5.5 7.5L10 12L14.5 7.5"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </button>
+
+      {open && (
+        <div
+          className={`cal-dd-menu${align === "right" ? " is-right" : ""}`}
+          role="listbox"
+          aria-label={label}
+        >
+          {options.map((opt) => {
+            const isActive = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="option"
+                aria-selected={isActive}
+                className={`cal-dd-option${isActive ? " is-active" : ""}`}
+                onClick={() => {
+                  onChange(opt.value);
+                  setOpen(false);
+                }}
+              >
+                <span>{opt.label}</span>
+                {isActive && (
+                  <svg
+                    className="cal-dd-check"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 20 20"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M4.5 10.5L8.2 14.2L15.5 6.8"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function withCurrentYearOption(baseOptions, currentYear) {
@@ -165,11 +306,21 @@ export function CalendarPage() {
       data?.days?.[Math.floor((data.days?.length || 0) / 2)] ||
       data?.days?.[0];
     if (anchor) {
-      setQuery({
-        mode: nextMode,
-        year: nextMode === "ad" ? anchor.year_ad : anchor.year_bs,
-        month: nextMode === "ad" ? anchor.month_ad : anchor.month_bs,
-      });
+      if (nextMode === "ad") {
+        const nextYear = Math.max(MIN_AD_YEAR, anchor.year_ad);
+        setQuery({
+          mode: nextMode,
+          year: nextYear,
+          month: nextYear > anchor.year_ad ? 1 : anchor.month_ad,
+        });
+      } else {
+        const nextYear = Math.max(MIN_BS_YEAR, anchor.year_bs);
+        setQuery({
+          mode: nextMode,
+          year: nextYear,
+          month: nextYear > anchor.year_bs ? 1 : anchor.month_bs,
+        });
+      }
     } else {
       setQuery({ mode: nextMode, year: null, month: null });
     }
@@ -235,7 +386,7 @@ export function CalendarPage() {
                     data?.prev_month &&
                     goToMonth(data.prev_month.year, data.prev_month.month)
                   }
-                  disabled={!data || state.loading}
+                  disabled={!data?.prev_month || state.loading}
                   aria-label={isAdMode ? "Previous AD month" : "Previous BS month"}
                   title={isAdMode ? "Previous month" : "Previous month"}
                 >
@@ -259,7 +410,7 @@ export function CalendarPage() {
                     data?.next_month &&
                     goToMonth(data.next_month.year, data.next_month.month)
                   }
-                  disabled={!data || state.loading}
+                  disabled={!data?.next_month || state.loading}
                   aria-label={isAdMode ? "Next AD month" : "Next BS month"}
                   title={isAdMode ? "Next month" : "Next month"}
                 >
@@ -270,70 +421,71 @@ export function CalendarPage() {
 
             {data && (
               <div className="cal-select-group" role="group" aria-label="Jump to month">
-                <select
-                  className="cal-select"
-                  aria-label={isAdMode ? "Select AD month" : "Select BS month"}
+                <CalDropdown
+                  label={isAdMode ? "Select AD month" : "Select BS month"}
                   value={data.month}
-                  onChange={(e) => goToMonth(data.year, Number(e.target.value))}
-                >
-                  {monthOptions.map((name, idx) => (
-                    <option key={name} value={idx + 1}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
+                  options={monthOptions.map((name, idx) => ({
+                    value: idx + 1,
+                    label: name,
+                  }))}
+                  onChange={(nextMonth) => goToMonth(data.year, nextMonth)}
+                />
 
-                <select
-                  className="cal-select cal-select-year"
-                  aria-label={isAdMode ? "Select AD year" : "Select BS year"}
+                <CalDropdown
+                  className="cal-dd-year"
+                  align="right"
+                  label={isAdMode ? "Select AD year" : "Select BS year"}
                   value={data.year}
-                  onChange={(e) => goToMonth(Number(e.target.value), data.month)}
-                >
-                  {yearOptions.map((yr) => (
-                    <option key={yr} value={yr}>
-                      {yr} {isAdMode ? "AD" : "BS"}
-                    </option>
-                  ))}
-                </select>
+                  options={yearOptions.map((yr) => ({
+                    value: yr,
+                    label: `${yr} ${isAdMode ? "AD" : "BS"}`,
+                  }))}
+                  onChange={(nextYear) => goToMonth(nextYear, data.month)}
+                />
               </div>
             )}
           </div>
         </div>
 
-        <div className="cal-legend-row">
-          <div className="cal-legend">
-            <span className="cal-legend-item">
-              <i className="cal-dot cal-dot-open" aria-hidden="true" />
-              Trading Open (Mon–Fri)
+        {data?.summary && (
+          <div className="cal-month-summary-row">
+            <span className="cal-stat-pill cal-stat-open">
+              {data.summary.trading_days} Trading Days
             </span>
-            <span className="cal-legend-item">
-              <i className="cal-dot cal-dot-holiday" aria-hidden="true" />
-              NEPSE Holiday
+            <span className="cal-stat-pill cal-stat-holiday">
+              {data.summary.public_holidays} Public Holidays
             </span>
-            <span className="cal-legend-item">
-              <i className="cal-dot cal-dot-weekend" aria-hidden="true" />
-              Weekend (Sat/Sun)
+            <span className="cal-stat-pill">
+              {data.summary.weekend_days} Weekends
             </span>
-            <span className="cal-legend-item">
-              <i className="cal-dot cal-dot-today" aria-hidden="true" />
-              Today
-            </span>
+            {data.summary.month_change !== null && (
+              <span className="cal-stat-pill cal-month-change-pill">
+                <span className="cal-month-change-label">NEPSE this month</span>{" "}
+                <strong
+                  className={
+                    data.summary.month_change > 0
+                      ? "is-up"
+                      : data.summary.month_change < 0
+                        ? "is-down"
+                        : ""
+                  }
+                >
+                  {formatSigned(data.summary.month_change, 2)}
+                  {data.summary.month_percent_change !== null
+                    ? ` (${formatSigned(data.summary.month_percent_change, 2)}%)`
+                    : ""}
+                </strong>
+              </span>
+            )}
+            {(data.summary.up_days > 0 || data.summary.down_days > 0) && (
+              <span className="cal-stat-pill cal-updown-pill">
+                <span className="is-up">{data.summary.up_days} up</span>
+                <span className="cal-detail-sep"> / </span>
+                <span className="is-down">{data.summary.down_days} down</span>
+              </span>
+            )}
           </div>
-
-          {data?.summary && (
-            <div className="cal-stats">
-              <span className="cal-stat-pill cal-stat-open">
-                {data.summary.trading_days} Trading Days
-              </span>
-              <span className="cal-stat-pill cal-stat-holiday">
-                {data.summary.public_holidays} Public Holidays
-              </span>
-              <span className="cal-stat-pill">
-                {data.summary.weekend_days} Weekends
-              </span>
-            </div>
-          )}
-        </div>
+        )}
 
         {state.error && (
           <div className="cal-banner cal-banner-error" role="alert">
@@ -369,17 +521,29 @@ export function CalendarPage() {
 
               const dayIndex = isAdMode ? day.day_ad - 1 : day.day_bs - 1;
               const isSelected = selectedDay?.ad_date === day.ad_date;
-              const statusClass = day.holiday_name
-                ? "is-holiday"
-                : day.is_weekend
-                  ? "is-weekend"
-                  : "is-open";
+              const nepseDir = getNepseDirection(day.nepse);
+              const isClosed = Boolean(day.holiday_name) || day.is_weekend;
+              const statusClass =
+                nepseDir === "up"
+                  ? "is-nepse-up"
+                  : nepseDir === "down"
+                    ? "is-nepse-down"
+                    : nepseDir === "flat"
+                      ? "is-nepse-flat"
+                      : isClosed
+                        ? "is-closed"
+                        : "is-neutral";
 
               const primaryDay = isAdMode ? day.day_ad : day.day_bs;
               const secondary = getSecondaryDateParts(day, dayIndex, isAdMode);
+              const pctLabel =
+                day.nepse?.percent_change !== null &&
+                day.nepse?.percent_change !== undefined
+                  ? `${formatSigned(day.nepse.percent_change, 2)}%`
+                  : null;
               const cellAriaLabel = isAdMode
-                ? `${day.month_ad_name} ${day.day_ad}, ${day.year_ad} AD (${day.month_bs_name_en} ${day.day_bs}, ${day.year_bs} BS) - ${getDayStatusLabel(day)}${day.holiday_name ? `: ${day.holiday_name}` : ""}`
-                : `${day.month_bs_name_en} ${day.day_bs}, ${day.year_bs} BS (${day.ad_date}) - ${getDayStatusLabel(day)}${day.holiday_name ? `: ${day.holiday_name}` : ""}`;
+                ? `${day.month_ad_name} ${day.day_ad}, ${day.year_ad} AD (${day.month_bs_name_en} ${day.day_bs}, ${day.year_bs} BS) - ${getDayStatusLabel(day)}${day.holiday_name ? `: ${day.holiday_name}` : ""}${pctLabel ? `, NEPSE ${pctLabel}` : ""}`
+                : `${day.month_bs_name_en} ${day.day_bs}, ${day.year_bs} BS (${day.ad_date}) - ${getDayStatusLabel(day)}${day.holiday_name ? `: ${day.holiday_name}` : ""}${pctLabel ? `, NEPSE ${pctLabel}` : ""}`;
 
               return (
                 <button
@@ -390,12 +554,12 @@ export function CalendarPage() {
                     "cal-cell",
                     statusClass,
                     day.is_today ? "is-today" : "",
-                    day.is_past ? "is-past" : "",
                     isSelected ? "is-selected" : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
                   aria-label={cellAriaLabel}
+                  title={day.holiday_name || undefined}
                 >
                   <div className="cal-cell-top">
                     <span className="cal-bs-np">{day.day_bs_np}</span>
@@ -411,24 +575,11 @@ export function CalendarPage() {
                     <span className="cal-bs-day">{primaryDay}</span>
                   </div>
 
-                  <div className="cal-cell-foot">
-                    {day.holiday_name ? (
-                      <span className="cal-badge cal-badge-holiday" title={day.holiday_name}>
-                        <span className="cal-badge-dot" aria-hidden="true" />
-                        <span className="cal-badge-text">{day.holiday_name}</span>
-                      </span>
-                    ) : day.is_weekend ? (
-                      <span className="cal-badge cal-badge-weekend">
-                        <span className="cal-badge-dot" aria-hidden="true" />
-                        <span className="cal-badge-text">Closed</span>
-                      </span>
-                    ) : (
-                      <span className="cal-badge cal-badge-open">
-                        <span className="cal-badge-dot" aria-hidden="true" />
-                        <span className="cal-badge-text">Open</span>
-                      </span>
-                    )}
-                  </div>
+                  {pctLabel ? (
+                    <div className="cal-cell-foot">
+                      <span className="cal-nepse-pct">{pctLabel}</span>
+                    </div>
+                  ) : null}
                 </button>
               );
             })}
@@ -479,12 +630,56 @@ export function CalendarPage() {
                 {selectedDay.holiday_name
                   ? `Closed · ${selectedDay.holiday_name}`
                   : selectedDay.is_weekend
-                    ? "Closed · NEPSE Weekend"
-                    : "NEPSE Market Open (11:00 AM – 3:00 PM)"}
+                    ? "Closed · Weekend"
+                    : "Market Open"}
               </span>
             </div>
+
+            {selectedDay.nepse && (
+              <div className="cal-detail-ohlcv">
+                <span>
+                  NEPSE <strong>{formatNumber(selectedDay.nepse.close)}</strong>{" "}
+                  <span
+                    className={
+                      (selectedDay.nepse.change ?? 0) > 0
+                        ? "is-up"
+                        : (selectedDay.nepse.change ?? 0) < 0
+                          ? "is-down"
+                          : ""
+                    }
+                  >
+                    {formatSigned(selectedDay.nepse.change)} (
+                    {formatSigned(selectedDay.nepse.percent_change)}%)
+                  </span>
+                </span>
+                <span className="cal-detail-sep">·</span>
+                <span>O {formatNumber(selectedDay.nepse.open)}</span>
+                <span>H {formatNumber(selectedDay.nepse.high)}</span>
+                <span>L {formatNumber(selectedDay.nepse.low)}</span>
+                <span>Vol {formatCompactVolume(selectedDay.nepse.volume)}</span>
+              </div>
+            )}
           </div>
         )}
+
+        <div className="cal-legend-footer">
+          <span className="cal-legend-item">
+            <i className="cal-swatch cal-swatch-up" aria-hidden="true" />
+            NEPSE up
+          </span>
+          <span className="cal-legend-item">
+            <i className="cal-swatch cal-swatch-down" aria-hidden="true" />
+            NEPSE down
+          </span>
+          <span className="cal-legend-item">
+            <i className="cal-swatch cal-swatch-closed" aria-hidden="true" />
+            Market closed
+          </span>
+          <span className="cal-legend-item">
+            <i className="cal-swatch cal-swatch-today" aria-hidden="true" />
+            Today
+          </span>
+        </div>
       </div>
 
       {data && (

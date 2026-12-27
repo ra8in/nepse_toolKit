@@ -154,6 +154,18 @@ def test_calendar_endpoint_supports_bs_and_ad_modes_and_validates_params(monkeyp
     assert bad_mode.status_code == 400
     assert "must be 'bs' or 'ad'" in bad_mode.json()["message"]
 
+    pre_2083_bs = client.get("/api/calendar?year=2082&month=12")
+    assert pre_2083_bs.status_code == 400
+    assert "2083" in pre_2083_bs.json()["message"]
+
+    pre_2026_ad = client.get("/api/calendar?mode=ad&year=2025&month=12")
+    assert pre_2026_ad.status_code == 400
+    assert "2026" in pre_2026_ad.json()["message"]
+
+    min_bs = client.get("/api/calendar?year=2083&month=1")
+    assert min_bs.status_code == 200
+    assert min_bs.json()["prev_month"] is None
+
 
 
 def test_fetch_nepse_holidays_db_first_backfill_and_stale_fallback(monkeypatch):
@@ -267,3 +279,154 @@ def test_fetch_nepse_holidays_backs_off_after_db_error(monkeypatch):
     assert h2 == {"2027-01-15": ["Maghe Sankranti"]}
     assert db_calls == [2026]  # second AD year skipped broken DB during cooldown
     cal_mod.clear_holiday_cache()
+
+
+def test_build_calendar_month_attaches_nepse_index_ohlcv_and_summary(monkeypatch):
+    cal_mod.clear_holiday_cache()
+    monkeypatch.setattr(cal_mod, "get_nepal_today_bs", lambda: (2083, 9, 8, "2026-12-23"))
+    monkeypatch.setattr(cal_mod, "fetch_nepse_holidays_for_ad_year", lambda ad_year: ({}, True))
+    monkeypatch.setattr(
+        cal_mod,
+        "get_nepse_index_history_for_range",
+        lambda start_date, end_date: (
+            {
+                "2026-12-21": {
+                    "open": 2560.0,
+                    "high": 2570.0,
+                    "low": 2550.0,
+                    "close": 2561.23,
+                    "change": -10.0,
+                    "percent_change": -0.39,
+                    "volume": 8000000,
+                },
+                "2026-12-22": {
+                    "open": 2561.16,
+                    "high": 2568.75,
+                    "low": 2550.72,
+                    "close": 2568.75,
+                    "change": 7.52,
+                    "percent_change": 0.29,
+                    "volume": 8731331,
+                },
+                "2026-12-23": {
+                    "open": 2566.35,
+                    "high": 2579.54,
+                    "low": 2564.76,
+                    "close": 2573.58,
+                    "change": 4.82,
+                    "percent_change": 0.18,
+                    "volume": 11749406,
+                },
+            },
+            True,
+        ),
+    )
+
+    payload = cal_mod.build_calendar_month(year_bs=2083, month_bs=9)
+    assert payload["nepse_index_available"] is True
+    assert payload["summary"]["up_days"] == 2
+    assert payload["summary"]["down_days"] == 1
+    assert payload["summary"]["flat_days"] == 0
+    assert payload["summary"]["month_change"] == 2.35  # 2573.58 - (2561.23 - (-10.0))
+
+    day_8 = next(d for d in payload["days"] if d["day_bs"] == 8)
+    assert day_8["ad_date"] == "2026-12-23"
+    assert day_8["nepse"]["percent_change"] == 0.18
+    assert day_8["nepse"]["volume"] == 11749406
+
+
+def test_get_nepse_index_history_rounds_pct_instead_of_truncating(monkeypatch):
+    cal_mod.clear_holiday_cache()
+    monkeypatch.setattr(cal_mod, "database_configured", lambda: True)
+    monkeypatch.setattr(
+        cal_mod,
+        "load_index_history",
+        lambda index_id, start_date, end_date, limit: [
+            {
+                "business_date": "2026-12-18",
+                "open": 2571.19,
+                "high": 2575.0,
+                "low": 2565.0,
+                "close": 2571.38,
+                "change": 0.13,
+                "percent_change": 0.0,  # NEPSE API truncates 0.005056 -> 0.0
+                "turnover_value": 1000.0,
+                "volume": 500,
+                "transactions": 10,
+            }
+        ],
+    )
+    by_date, ok = cal_mod.get_nepse_index_history_for_range("2026-12-01", "2026-12-31")
+    assert ok is True
+    assert by_date["2026-12-18"]["percent_change"] == 0.01
+
+
+def test_sync_nepse_indices_if_due_guards_holidays_time_and_once_per_day(monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    npt = ZoneInfo("Asia/Kathmandu")
+    monkeypatch.setattr(cal_mod, "database_configured", lambda: True)
+    monkeypatch.setattr(
+        cal_mod,
+        "get_cached_holidays_for_ad_year",
+        lambda yr: ({"2026-12-25": ["Christmas Day"]}, True),
+    )
+
+    sync_calls = []
+    monkeypatch.setattr(
+        cal_mod,
+        "sync_nepse_indices",
+        lambda size=20, limit=1: sync_calls.append((size, limit))
+        or {"indices_checked": 17, "indices_saved": 17, "rows_saved": 17, "errors": []},
+    )
+    latest_date = {"value": "2026-12-22"}
+    monkeypatch.setattr(
+        cal_mod,
+        "load_index_history",
+        lambda idx, limit=1: [{"business_date": latest_date["value"]}]
+        if latest_date["value"]
+        else [],
+    )
+
+    # 1. Weekend (Sunday 2026-12-27) -> skipped
+    r_weekend = cal_mod.sync_nepse_indices_if_due(now_npt=dt.datetime(2026, 12, 27, 15, 10, tzinfo=npt))
+    assert r_weekend["skipped"] is True and r_weekend["reason"] == "weekend"
+
+    # 2. Holiday (Friday 2026-12-25 Christmas) -> skipped
+    r_holiday = cal_mod.sync_nepse_indices_if_due(now_npt=dt.datetime(2026, 12, 25, 15, 10, tzinfo=npt))
+    assert r_holiday["skipped"] is True and r_holiday["reason"] == "holiday"
+
+    # 3. Trading day before 3:05 PM NPT (Wednesday 2026-12-23 14:55) -> skipped
+    r_early = cal_mod.sync_nepse_indices_if_due(now_npt=dt.datetime(2026, 12, 23, 14, 55, tzinfo=npt))
+    assert r_early["skipped"] is True and r_early["reason"] == "before_market_close"
+
+    # 4. Trading day after 3:05 PM NPT (Wednesday 2026-12-23 15:05) -> syncs 20 recent days
+    r_sync = cal_mod.sync_nepse_indices_if_due(now_npt=dt.datetime(2026, 12, 23, 15, 5, tzinfo=npt))
+    assert r_sync["synced"] is True and r_sync["rows_saved"] == 17
+    assert sync_calls == [(20, 1)]
+
+    # 5. Same day already synced -> skipped (once a day only)
+    latest_date["value"] = "2026-12-23"
+    r_dup = cal_mod.sync_nepse_indices_if_due(now_npt=dt.datetime(2026, 12, 23, 16, 0, tzinfo=npt))
+    assert r_dup["skipped"] is True and r_dup["reason"] == "already_synced_today"
+    assert len(sync_calls) == 1
+
+
+def test_indices_cron_requires_secret_and_returns_result(monkeypatch):
+    monkeypatch.setenv("CRON_SECRET", "idx-secret-999")
+
+    unauth = client.post("/api/indices/cron")
+    assert unauth.status_code == 401
+
+    monkeypatch.setattr(
+        index_mod,
+        "sync_nepse_indices_if_due",
+        lambda **kwargs: {"synced": True, "skipped": False, "rows_saved": 17},
+    )
+    ok = client.post(
+        "/api/indices/cron",
+        headers={"Authorization": "Bearer idx-secret-999"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["synced"] is True
+    assert ok.json()["rows_saved"] == 17

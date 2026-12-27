@@ -86,6 +86,11 @@
       "schedule": "15 12 * * *",
       "path": "/api/dividends/cron",
       "requestMethod": "POST"
+    },
+    "indices-close": {
+      "schedule": "20 9 * * 1-5",
+      "path": "/api/indices/cron",
+      "requestMethod": "POST"
     }
   }
 }

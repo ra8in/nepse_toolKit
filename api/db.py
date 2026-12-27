@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 API_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = API_DIR / "schema.sql"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 logger = logging.getLogger("nepse.db")
 STATUS_LABELS = {
     "proposed": "Proposed",
@@ -1023,6 +1023,391 @@ def sync_nepse_holidays(
     }
 
 
+CANONICAL_MARKET_INDICES: tuple[dict[str, Any], ...] = (
+    {"nepse_index_id": 58, "name": "NEPSE Index", "category": "index"},
+    {"nepse_index_id": 57, "name": "Sensitive Index", "category": "index"},
+    {"nepse_index_id": 62, "name": "Float Index", "category": "index"},
+    {"nepse_index_id": 63, "name": "Sensitive Float Index", "category": "index"},
+    {"nepse_index_id": 51, "name": "Banking SubIndex", "category": "sub_index"},
+    {"nepse_index_id": 52, "name": "Hotels And Tourism Index", "category": "sub_index"},
+    {"nepse_index_id": 53, "name": "Others Index", "category": "sub_index"},
+    {"nepse_index_id": 54, "name": "HydroPower Index", "category": "sub_index"},
+    {"nepse_index_id": 55, "name": "Development Bank Index", "category": "sub_index"},
+    {"nepse_index_id": 56, "name": "Manufacturing And Processing", "category": "sub_index"},
+    {"nepse_index_id": 59, "name": "Non Life Insurance", "category": "sub_index"},
+    {"nepse_index_id": 60, "name": "Finance Index", "category": "sub_index"},
+    {"nepse_index_id": 61, "name": "Trading Index", "category": "sub_index"},
+    {"nepse_index_id": 64, "name": "Microfinance Index", "category": "sub_index"},
+    {"nepse_index_id": 65, "name": "Life Insurance", "category": "sub_index"},
+    {"nepse_index_id": 66, "name": "Mutual Fund", "category": "sub_index"},
+    {"nepse_index_id": 67, "name": "Investment Index", "category": "sub_index"},
+)
+_MAIN_INDEX_IDS = {57, 58, 62, 63}
+_INDEX_META_BY_ID = {int(item["nepse_index_id"]): item for item in CANONICAL_MARKET_INDICES}
+
+
+def _slugify_index_name(name: str) -> str:
+    chars = [ch.lower() if ch.isalnum() else "-" for ch in name.strip()]
+    slug = "".join(chars)
+    while "--" in slug:
+        slug = slug.replace("--", "-")
+    return slug.strip("-")[:64] or "index"
+
+
+def _int_or_none(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_market_index(raw: dict[str, Any], *, default_category: str | None = None) -> dict[str, Any] | None:
+    nepse_id = _int_or_none(raw.get("nepse_index_id", raw.get("id")))
+    if nepse_id is None:
+        return None
+    fallback = _INDEX_META_BY_ID.get(nepse_id)
+    name = str(raw.get("name") or raw.get("index") or (fallback["name"] if fallback else f"Index {nepse_id}")).strip()
+    if not name:
+        return None
+    category = raw.get("category") or default_category or (
+        "index" if nepse_id in _MAIN_INDEX_IDS else "sub_index"
+    )
+    if category not in ("index", "sub_index"):
+        category = "index" if nepse_id in _MAIN_INDEX_IDS else "sub_index"
+    slug = str(raw.get("slug") or _slugify_index_name(name)).strip()[:64]
+    return {
+        "nepse_index_id": nepse_id,
+        "name": name,
+        "slug": slug,
+        "category": category,
+    }
+
+
+def _save_market_indices_conn(conn: Any, indices: list[dict[str, Any]]) -> dict[int, int]:
+    """Upsert market_indices rows on an existing DB connection and return {nepse_index_id: db_id}."""
+    deduped: dict[int, dict[str, Any]] = {}
+    for raw in indices:
+        normalized = _normalize_market_index(raw)
+        if normalized is not None:
+            deduped[normalized["nepse_index_id"]] = normalized
+    if not deduped:
+        return {}
+
+    ordered = sorted(deduped.values(), key=lambda item: item["nepse_index_id"])
+    rows = conn.execute(
+        """
+        INSERT INTO market_indices (nepse_index_id, name, slug, category)
+        VALUES """ + _bulk_placeholders(len(ordered), 4) + """
+        ON CONFLICT (nepse_index_id) DO UPDATE SET
+            name = EXCLUDED.name,
+            slug = EXCLUDED.slug,
+            category = EXCLUDED.category,
+            is_active = true,
+            updated_at = now()
+        RETURNING id, nepse_index_id
+        """,
+        [
+            value
+            for item in ordered
+            for value in (
+                item["nepse_index_id"],
+                item["name"],
+                item["slug"],
+                item["category"],
+            )
+        ],
+    ).fetchall()
+    return {int(row["nepse_index_id"]): int(row["id"]) for row in rows}
+
+
+def save_market_indices(indices: list[dict[str, Any]]) -> dict[int, int]:
+    """Upsert NEPSE market indices and sub-indices into Neon."""
+    with _connect() as conn:
+        return _save_market_indices_conn(conn, indices)
+
+
+def save_index_history(
+    rows_by_nepse_id: dict[int, list[dict[str, Any]]],
+    *,
+    indices: list[dict[str, Any]] | None = None,
+    chunk_size: int = 200,
+) -> dict[str, Any]:
+    """Bulk upsert daily OHLCV history rows for NEPSE indices and sub-indices."""
+    now_utc = datetime.now(timezone.utc)
+    meta_list: list[dict[str, Any]] = list(indices) if indices else []
+    known_ids = {
+        _int_or_none(item.get("nepse_index_id", item.get("id"))) for item in meta_list
+    }
+    for nepse_id in rows_by_nepse_id:
+        if int(nepse_id) not in known_ids:
+            fallback = _INDEX_META_BY_ID.get(int(nepse_id))
+            meta_list.append(
+                fallback
+                if fallback is not None
+                else {"nepse_index_id": int(nepse_id), "name": f"Index {int(nepse_id)}"}
+            )
+
+    if not meta_list:
+        return {"indices_saved": 0, "rows_saved": 0}
+
+    with _connect() as conn:
+        index_id_map = _save_market_indices_conn(conn, meta_list)
+        prepared_by_key: dict[tuple[int, date], tuple[Any, ...]] = {}
+        for raw_nepse_id, records in rows_by_nepse_id.items():
+            nepse_id = int(raw_nepse_id)
+            db_index_id = index_id_map.get(nepse_id)
+            if db_index_id is None or not isinstance(records, list):
+                continue
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                bdate = _parse_date(rec.get("businessDate") or rec.get("business_date"))
+                if bdate is None:
+                    continue
+                prepared_by_key[(db_index_id, bdate)] = (
+                    db_index_id,
+                    bdate,
+                    _number(rec.get("openIndex", rec.get("open_index"))),
+                    _number(rec.get("highIndex", rec.get("high_index"))),
+                    _number(rec.get("lowIndex", rec.get("low_index"))),
+                    _number(rec.get("closingIndex", rec.get("close_index"))),
+                    _number(rec.get("absChange", rec.get("abs_change"))),
+                    _number(rec.get("percentageChange", rec.get("percent_change"))),
+                    _number(rec.get("turnoverValue", rec.get("turnover_value"))),
+                    _int_or_none(rec.get("turnoverVolume", rec.get("turnover_volume"))),
+                    _int_or_none(rec.get("totalTransaction", rec.get("total_transaction"))),
+                    _number(rec.get("fiftyTwoWeekHigh", rec.get("week_52_high"))),
+                    _number(rec.get("fiftyTwoWeekLow", rec.get("week_52_low"))),
+                    _int_or_none(rec.get("id", rec.get("nepse_history_id"))),
+                    now_utc,
+                )
+
+        all_rows = list(prepared_by_key.values())
+        step = max(1, int(chunk_size))
+        for start in range(0, len(all_rows), step):
+            batch = all_rows[start : start + step]
+            conn.execute(
+                """
+                INSERT INTO index_history (
+                    index_id, business_date,
+                    open_index, high_index, low_index, close_index,
+                    abs_change, percent_change,
+                    turnover_value, turnover_volume, total_transaction,
+                    week_52_high, week_52_low,
+                    nepse_history_id, fetched_at
+                )
+                VALUES """ + _bulk_placeholders(len(batch), 15) + """
+                ON CONFLICT (index_id, business_date) DO UPDATE SET
+                    open_index = COALESCE(EXCLUDED.open_index, index_history.open_index),
+                    high_index = COALESCE(EXCLUDED.high_index, index_history.high_index),
+                    low_index = COALESCE(EXCLUDED.low_index, index_history.low_index),
+                    close_index = COALESCE(EXCLUDED.close_index, index_history.close_index),
+                    abs_change = COALESCE(EXCLUDED.abs_change, index_history.abs_change),
+                    percent_change = COALESCE(EXCLUDED.percent_change, index_history.percent_change),
+                    turnover_value = COALESCE(EXCLUDED.turnover_value, index_history.turnover_value),
+                    turnover_volume = COALESCE(EXCLUDED.turnover_volume, index_history.turnover_volume),
+                    total_transaction = COALESCE(EXCLUDED.total_transaction, index_history.total_transaction),
+                    week_52_high = COALESCE(EXCLUDED.week_52_high, index_history.week_52_high),
+                    week_52_low = COALESCE(EXCLUDED.week_52_low, index_history.week_52_low),
+                    nepse_history_id = COALESCE(EXCLUDED.nepse_history_id, index_history.nepse_history_id),
+                    fetched_at = EXCLUDED.fetched_at,
+                    updated_at = now()
+                """,
+                [value for row in batch for value in row],
+            )
+
+    return {
+        "indices_saved": len(index_id_map),
+        "rows_saved": len(all_rows),
+    }
+
+
+def load_market_indices() -> list[dict[str, Any]]:
+    """Load stored NEPSE indices and sub-indices ordered with NEPSE Index first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT mi.id, mi.nepse_index_id, mi.name, mi.slug, mi.category, mi.is_active,
+                   MAX(ih.business_date) AS latest_date,
+                   COUNT(ih.id) AS history_count
+            FROM market_indices AS mi
+            LEFT JOIN index_history AS ih ON ih.index_id = mi.id
+            WHERE mi.is_active = true
+            GROUP BY mi.id
+            ORDER BY
+                CASE WHEN mi.nepse_index_id = 58 THEN 0
+                     WHEN mi.category = 'index' THEN 1
+                     ELSE 2 END,
+                mi.name ASC
+            """
+        ).fetchall()
+    return [
+        {
+            "nepse_index_id": int(row["nepse_index_id"]),
+            "name": row["name"],
+            "slug": row["slug"],
+            "category": row["category"],
+            "latest_date": row["latest_date"].isoformat() if row["latest_date"] else None,
+            "history_count": int(row["history_count"] or 0),
+        }
+        for row in rows
+    ]
+
+
+def load_index_history(
+    nepse_index_id: int | None = None,
+    *,
+    start_date: str | date | None = None,
+    end_date: str | date | None = None,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Load stored daily OHLCV index history rows from Neon."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if nepse_index_id is not None:
+        clauses.append("mi.nepse_index_id = %s")
+        params.append(int(nepse_index_id))
+    parsed_start = _parse_date(start_date)
+    if parsed_start is not None:
+        clauses.append("ih.business_date >= %s")
+        params.append(parsed_start)
+    parsed_end = _parse_date(end_date)
+    if parsed_end is not None:
+        clauses.append("ih.business_date <= %s")
+        params.append(parsed_end)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    safe_limit = max(1, min(int(limit), 5000))
+    params.append(safe_limit)
+
+    with _connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT mi.nepse_index_id, mi.name, mi.slug, mi.category,
+                   ih.business_date,
+                   ih.open_index, ih.high_index, ih.low_index, ih.close_index,
+                   ih.abs_change, ih.percent_change,
+                   ih.turnover_value, ih.turnover_volume, ih.total_transaction,
+                   ih.week_52_high, ih.week_52_low
+            FROM index_history AS ih
+            JOIN market_indices AS mi ON mi.id = ih.index_id
+            {where_sql}
+            ORDER BY ih.business_date DESC, mi.nepse_index_id ASC
+            LIMIT %s
+            """,
+            params,
+        ).fetchall()
+
+    return [
+        {
+            "nepse_index_id": int(row["nepse_index_id"]),
+            "name": row["name"],
+            "slug": row["slug"],
+            "category": row["category"],
+            "business_date": row["business_date"].isoformat(),
+            "open": _float_or_none(row["open_index"]),
+            "high": _float_or_none(row["high_index"]),
+            "low": _float_or_none(row["low_index"]),
+            "close": _float_or_none(row["close_index"]),
+            "change": _float_or_none(row["abs_change"]),
+            "percent_change": _float_or_none(row["percent_change"]),
+            "turnover_value": _float_or_none(row["turnover_value"]),
+            "volume": _int_or_none(row["turnover_volume"]),
+            "transactions": _int_or_none(row["total_transaction"]),
+            "week_52_high": _float_or_none(row["week_52_high"]),
+            "week_52_low": _float_or_none(row["week_52_low"]),
+        }
+        for row in rows
+    ]
+
+
+def _fetch_index_catalog(nepse: Any) -> list[dict[str, Any]]:
+    """Return normalized market index + sub-index metadata from NEPSE with canonical fallback."""
+    catalog: dict[int, dict[str, Any]] = {
+        int(item["nepse_index_id"]): _normalize_market_index(item)  # type: ignore[misc]
+        for item in CANONICAL_MARKET_INDICES
+    }
+    for getter_name, category in (
+        ("get_nepse_index", "index"),
+        ("get_sub_indices", "sub_index"),
+    ):
+        getter = getattr(nepse, getter_name, None)
+        if not callable(getter):
+            continue
+        try:
+            raw_list = getter()
+        except Exception as exc:
+            logger.warning("NEPSE %s failed; using canonical index list: %s", getter_name, exc)
+            continue
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    continue
+                normalized = _normalize_market_index(entry, default_category=category)
+                if normalized is not None:
+                    catalog[normalized["nepse_index_id"]] = normalized
+    return sorted(catalog.values(), key=lambda item: item["nepse_index_id"])
+
+
+def sync_nepse_indices(
+    *,
+    index_ids: list[int] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    size: int = 500,
+    limit: int | None = 0,
+    migrate: bool = False,
+    nepse_client: Any = None,
+) -> dict[str, Any]:
+    """Fetch NEPSE index and sub-index OHLCV history and upsert into Neon."""
+    if migrate:
+        migrate_database()
+    if not database_configured():
+        raise RuntimeError("DATABASE_URL is not configured.")
+
+    nepse = nepse_client if nepse_client is not None else create_nepse_client(timeout=(5.0, 15.0))
+    catalog = _fetch_index_catalog(nepse)
+    if index_ids:
+        wanted = {int(i) for i in index_ids}
+        selected = [item for item in catalog if item["nepse_index_id"] in wanted]
+    else:
+        selected = catalog
+
+    effective_start = start_date if start_date is not None else "2000-01-01"
+    rows_by_nepse_id: dict[int, list[dict[str, Any]]] = {}
+    errors: list[str] = []
+
+    for item in selected:
+        nepse_id = int(item["nepse_index_id"])
+        try:
+            history = nepse.get_index_history(
+                nepse_id,
+                start_date=effective_start,
+                end_date=end_date,
+                size=size,
+                limit=limit,
+                use_cache=False,
+            )
+            if isinstance(history, list):
+                rows_by_nepse_id[nepse_id] = history
+            else:
+                errors.append(f"{nepse_id}: unexpected payload type {type(history).__name__}")
+        except Exception as exc:
+            logger.warning("Failed fetching NEPSE index history for %s: %s", nepse_id, exc)
+            errors.append(f"{nepse_id}: {exc}")
+
+    saved = save_index_history(rows_by_nepse_id, indices=selected)
+    return {
+        "indices_checked": len(selected),
+        "indices_saved": saved["indices_saved"],
+        "rows_saved": saved["rows_saved"],
+        "errors": errors,
+        "source": "neon",
+    }
+
+
 def _normalize_fiscal_year(value: str) -> str | None:
     parts = value.strip().replace("/", "-").replace("_", "-").split("-")
     parts = [part.strip() for part in parts if part.strip()]
@@ -1121,8 +1506,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Initialize or sync the NEPSE Toolkit Neon database.")
     parser.add_argument(
         "command",
-        choices=("migrate", "sync", "holidays"),
-        help="Apply schema, backfill announcements, or sync NEPSE calendar holidays into Neon",
+        choices=("migrate", "sync", "holidays", "indices"),
+        help="Apply schema, backfill announcements, sync NEPSE calendar holidays, or sync NEPSE index OHLCV history into Neon",
     )
     parser.add_argument(
         "--batch-size",
@@ -1142,6 +1527,25 @@ def main() -> None:
         nargs="+",
         default=None,
         help="Optional AD years for `holidays` sync (default: previous, current, next AD year)",
+    )
+    parser.add_argument(
+        "--ids",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Optional NEPSE index IDs for `indices` sync (default: all 17 indices & sub-indices)",
+    )
+    parser.add_argument(
+        "--start-date",
+        type=str,
+        default=None,
+        help="Optional YYYY-MM-DD start date for `indices` backfill (default: 2000-01-01)",
+    )
+    parser.add_argument(
+        "--end-date",
+        type=str,
+        default=None,
+        help="Optional YYYY-MM-DD end date for `indices` backfill",
     )
     parser.add_argument(
         "--force",
@@ -1170,6 +1574,20 @@ def main() -> None:
         print(
             f"Synced {summary['holidays_saved']} NEPSE holidays for AD year(s) "
             f"{summary['years_synced'] or 'none (already up to date)'}."
+        )
+        return
+
+    if args.command == "indices":
+        summary = sync_nepse_indices(
+            index_ids=args.ids,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            migrate=args.migrate,
+        )
+        print(
+            f"Synced {summary['rows_saved']} index OHLCV row(s) across "
+            f"{summary['indices_saved']}/{summary['indices_checked']} NEPSE indices"
+            + (f" ({len(summary['errors'])} error(s))." if summary["errors"] else ".")
         )
         return
 

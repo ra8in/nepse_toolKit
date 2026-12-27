@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from datetime import date, datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -25,21 +26,28 @@ from nepalify.text.constants import (
 from api.db import (
     create_nepse_client,
     database_configured,
+    load_index_history,
     load_nepse_holidays,
     save_nepse_holidays,
+    sync_nepse_indices,
 )
 
 logger = logging.getLogger("nepse.calendar")
 
 NEPAL_TZ = ZoneInfo("Asia/Kathmandu")
-MIN_BS_YEAR = 2000
+NEPSE_MAIN_INDEX_ID = 58
+MIN_BS_YEAR = 2083
 MAX_BS_YEAR = 2100
-MIN_AD_YEAR = 1944
+MIN_AD_YEAR = 2026
 MAX_AD_YEAR = 2043
 HOLIDAY_CACHE_TTL_SECONDS = 6 * 3600
+INDEX_HISTORY_CACHE_TTL_SECONDS = 5 * 60
 DB_HOLIDAY_TTL_CURRENT_SECONDS = 24 * 3600
 DB_HOLIDAY_TTL_PAST_SECONDS = 30 * 24 * 3600
 DB_ERROR_COOLDOWN_SECONDS = 60
+
+_index_cache_lock = threading.Lock()
+_index_cache: dict[tuple[str, str], tuple[float, dict[str, dict[str, Any]]]] = {}
 
 _AD_MONTH_SHORT = (
     "Jan",
@@ -192,11 +200,168 @@ def fetch_nepse_holidays_for_ad_year(ad_year: int) -> tuple[dict[str, list[str]]
 
 
 def clear_holiday_cache() -> None:
-    """Clear the in-memory NEPSE holiday cache (used in tests)."""
+    """Clear the in-memory NEPSE holiday and index history caches (used in tests)."""
     global _db_retry_after
     with _holiday_cache_lock:
         _holiday_cache.clear()
         _db_retry_after = 0.0
+    with _index_cache_lock:
+        _index_cache.clear()
+
+
+def clear_index_history_cache() -> None:
+    """Clear only the in-memory NEPSE index history cache."""
+    with _index_cache_lock:
+        _index_cache.clear()
+
+
+def is_nepse_trading_day(
+    target_date: date | None = None,
+    *,
+    use_live_holidays: bool = False,
+) -> tuple[bool, str]:
+    """Return (is_open, reason) for target_date in NPT (Sat/Sun + NEPSE holidays closed)."""
+    day = target_date or datetime.now(NEPAL_TZ).date()
+    if day.weekday() in (5, 6):  # Saturday (5) or Sunday (6)
+        return False, "weekend"
+    holidays = (
+        fetch_nepse_holidays_for_ad_year(day.year)[0]
+        if use_live_holidays
+        else get_cached_holidays_for_ad_year(day.year)[0]
+    )
+    if day.isoformat() in holidays:
+        return False, "holiday"
+    return True, "trading_day"
+
+
+def sync_nepse_indices_if_due(
+    *,
+    now_npt: datetime | None = None,
+    force: bool = False,
+    require_after_close: bool = True,
+    size: int = 20,
+    limit: int = 1,
+    use_live_holidays: bool = False,
+) -> dict[str, Any]:
+    """Sync recent NEPSE index OHLCV rows once per trading day after 3:05 PM NPT.
+
+    Fetching the latest ~20 trading days automatically backfills any missed days.
+    """
+    now = now_npt.astimezone(NEPAL_TZ) if now_npt is not None else datetime.now(NEPAL_TZ)
+    today_date = now.date()
+    today_iso = today_date.isoformat()
+
+    if not database_configured():
+        raise RuntimeError("DATABASE_URL is not configured.")
+
+    if not force:
+        is_open, reason = is_nepse_trading_day(
+            today_date, use_live_holidays=use_live_holidays
+        )
+        if not is_open:
+            return {
+                "synced": False,
+                "skipped": True,
+                "reason": reason,
+                "date": today_iso,
+            }
+        if require_after_close and (now.hour, now.minute) < (15, 5):
+            return {
+                "synced": False,
+                "skipped": True,
+                "reason": "before_market_close",
+                "date": today_iso,
+            }
+        latest_rows = load_index_history(NEPSE_MAIN_INDEX_ID, limit=1)
+        latest_date = str(latest_rows[0]["business_date"]) if latest_rows else None
+        if latest_date and latest_date >= today_iso:
+            return {
+                "synced": False,
+                "skipped": True,
+                "reason": "already_synced_today",
+                "date": today_iso,
+                "latest_date": latest_date,
+            }
+
+    summary = sync_nepse_indices(size=size, limit=limit)
+    if summary.get("rows_saved", 0) > 0:
+        clear_index_history_cache()
+    return {
+        "synced": True,
+        "skipped": False,
+        "date": today_iso,
+        **summary,
+    }
+
+
+def get_nepse_index_history_for_range(
+    start_date: str, end_date: str
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Load daily NEPSE Index (id=58) OHLCV rows from Neon for [start_date, end_date]."""
+    global _db_retry_after
+    key = (start_date, end_date)
+    now_mono = time.monotonic()
+    with _index_cache_lock:
+        cached = _index_cache.get(key)
+        if cached and (now_mono - cached[0]) < INDEX_HISTORY_CACHE_TTL_SECONDS:
+            return cached[1], True
+    with _holiday_cache_lock:
+        should_try_db = database_configured() and now_mono >= _db_retry_after
+
+    if not should_try_db:
+        return {}, False
+
+    try:
+        rows = load_index_history(
+            NEPSE_MAIN_INDEX_ID,
+            start_date=start_date,
+            end_date=end_date,
+            limit=60,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to load NEPSE index history from DB for %s..%s: %s",
+            start_date,
+            end_date,
+            exc,
+        )
+        with _holiday_cache_lock:
+            _db_retry_after = time.monotonic() + DB_ERROR_COOLDOWN_SECONDS
+        return {}, False
+
+    by_date: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        bdate = row.get("business_date")
+        if not bdate:
+            continue
+        close_val = row.get("close")
+        change_val = row.get("change")
+        pct_val = row.get("percent_change")
+        if close_val is not None and change_val is not None:
+            prev_close = close_val - change_val
+            if prev_close:
+                pct_val = float(
+                    (
+                        Decimal(str(change_val))
+                        / Decimal(str(prev_close))
+                        * Decimal("100")
+                    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                )
+        by_date[str(bdate)] = {
+            "open": row.get("open"),
+            "high": row.get("high"),
+            "low": row.get("low"),
+            "close": close_val,
+            "change": change_val,
+            "percent_change": pct_val,
+            "turnover_value": row.get("turnover_value"),
+            "volume": row.get("volume"),
+            "transactions": row.get("transactions"),
+        }
+
+    with _index_cache_lock:
+        _index_cache[key] = (now_mono, by_date)
+    return by_date, True
 
 
 def _format_month_span(
@@ -296,6 +461,11 @@ def build_calendar_month(
 
     first = day_coords[0]
     last = day_coords[-1]
+    start_ad_iso = f"{first[3]:04d}-{first[4]:02d}-{first[5]:02d}"
+    end_ad_iso = f"{last[3]:04d}-{last[4]:02d}-{last[5]:02d}"
+    index_by_ad, nepse_index_available = get_nepse_index_history_for_range(
+        start_ad_iso, end_ad_iso
+    )
     ad_span = _format_month_span(first[3:6], last[3:6], _AD_MONTH_SHORT)
     bs_span = _format_month_span(first[0:3], last[0:3], MONTHS_ENGLISH)
     bs_span_np = _format_month_span(
@@ -305,18 +475,40 @@ def build_calendar_month(
         format_year=lambda yr: to_devanagari(str(yr)),
     )
 
-    prev_year, prev_month = (
-        (target_year - 1, 12) if target_month == 1 else (target_year, target_month - 1)
-    )
-    next_year, next_month = (
-        (target_year + 1, 1) if target_month == 12 else (target_year, target_month + 1)
-    )
+    min_year = MIN_BS_YEAR if cal_mode == "bs" else MIN_AD_YEAR
+    max_year = MAX_BS_YEAR if cal_mode == "bs" else MAX_AD_YEAR
+
+    prev_payload: dict[str, int] | None
+    if target_year <= min_year and target_month == 1:
+        prev_payload = None
+    else:
+        prev_year, prev_month = (
+            (target_year - 1, 12) if target_month == 1 else (target_year, target_month - 1)
+        )
+        prev_payload = {"year": prev_year, "month": prev_month}
+        if cal_mode == "bs":
+            prev_payload.update({"year_bs": prev_year, "month_bs": prev_month})
+
+    next_payload: dict[str, int] | None
+    if target_year >= max_year and target_month == 12:
+        next_payload = None
+    else:
+        next_year, next_month = (
+            (target_year + 1, 1) if target_month == 12 else (target_year, target_month + 1)
+        )
+        next_payload = {"year": next_year, "month": next_month}
+        if cal_mode == "bs":
+            next_payload.update({"year_bs": next_year, "month_bs": next_month})
 
     days: list[dict[str, Any]] = []
     holiday_items: list[dict[str, Any]] = []
     trading_days = 0
     weekend_days = 0
     public_holidays = 0
+    up_days = 0
+    down_days = 0
+    flat_days = 0
+    month_nepse_points: list[dict[str, Any]] = []
 
     for y_bs, m_bs, d_bs, y_ad, m_ad, d_ad, weekday in day_coords:
         ad_iso = f"{y_ad:04d}-{m_ad:02d}-{d_ad:02d}"
@@ -333,6 +525,20 @@ def build_calendar_month(
         is_market_open = not is_holiday
         is_today = (y_ad, m_ad, d_ad) == (today_y_ad, today_m_ad, today_d_ad)
         is_past = (y_ad, m_ad, d_ad) < (today_y_ad, today_m_ad, today_d_ad)
+        nepse_data = index_by_ad.get(ad_iso)
+
+        if nepse_data is not None:
+            month_nepse_points.append(nepse_data)
+            chg = nepse_data.get("change")
+            pct = nepse_data.get("percent_change")
+            signal = chg if chg is not None else pct
+            if signal is not None:
+                if signal > 0:
+                    up_days += 1
+                elif signal < 0:
+                    down_days += 1
+                else:
+                    flat_days += 1
 
         if is_market_open:
             trading_days += 1
@@ -382,15 +588,31 @@ def build_calendar_month(
                 "is_market_open": is_market_open,
                 "is_today": is_today,
                 "is_past": is_past,
+                "nepse": nepse_data,
             }
         )
 
+    month_change: float | None = None
+    month_percent_change: float | None = None
+    if month_nepse_points:
+        first_pt = month_nepse_points[0]
+        last_pt = month_nepse_points[-1]
+        first_close = first_pt.get("close")
+        first_change = first_pt.get("change")
+        last_close = last_pt.get("close")
+        if first_close is not None and first_change is not None and last_close is not None:
+            base = first_close - first_change
+            month_change = round(last_close - base, 2)
+            if base:
+                month_percent_change = round((month_change / base) * 100.0, 2)
+        else:
+            changes = [
+                pt["change"] for pt in month_nepse_points if pt.get("change") is not None
+            ]
+            if changes:
+                month_change = round(sum(changes), 2)
+
     year_np = to_devanagari(str(target_year))
-    prev_payload = {"year": prev_year, "month": prev_month}
-    next_payload = {"year": next_year, "month": next_month}
-    if cal_mode == "bs":
-        prev_payload.update({"year_bs": prev_year, "month_bs": prev_month})
-        next_payload.update({"year_bs": next_year, "month_bs": next_month})
 
     return {
         "mode": cal_mode,
@@ -427,11 +649,17 @@ def build_calendar_month(
             "ad_date": today_ad_iso,
         },
         "holidays_available": holidays_available,
+        "nepse_index_available": nepse_index_available,
         "summary": {
             "total_days": days_in_month,
             "trading_days": trading_days,
             "weekend_days": weekend_days,
             "public_holidays": public_holidays,
+            "up_days": up_days,
+            "down_days": down_days,
+            "flat_days": flat_days,
+            "month_change": month_change,
+            "month_percent_change": month_percent_change,
         },
         "holidays": holiday_items,
         "days": days,
