@@ -260,6 +260,31 @@ def test_dividend_standard_and_tax_shortfall():
     assert hathy_right.json()["adjusted_price"] == 416.67
 
 
+def test_dividend_with_right_shares():
+    res = client.post(
+        "/api/dividend",
+        json={
+            "qty": 103,
+            "bonus_percent": 10,
+            "cash_percent": 5,
+            "right_percent": 25,
+            "face_value": 100,
+        },
+    )
+    assert res.status_code == 200
+    d = res.json()
+    # 103 * 25% = 25.75 -> whole right = 25 (fractional 0.75 ineligible)
+    assert d["right_units"] == 25.75
+    assert d["whole_right_units"] == 25
+    assert d["fractional_right_units"] == 0.75
+    assert d["right_shares_cost"] == 2500.0
+    # Bonus: 10.3 -> 10 whole; Cash: 103*5 = 515; Tax: cash 25.75 + bonus 51.50 = 77.25
+    assert d["net_cash_receivable"] == 437.75
+    assert d["net_cash_after_right"] == 0.0
+    assert d["total_cash_payable_with_right"] == 2062.25
+    assert d["total_shares_after"] == 103 + 10 + 25
+
+
 def test_averaging_buy_and_par_lots():
     res = client.post(
         "/api/averaging",

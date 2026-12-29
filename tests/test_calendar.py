@@ -400,6 +400,14 @@ def test_sync_nepse_indices_if_due_guards_holidays_time_and_once_per_day(monkeyp
     r_early = cal_mod.sync_nepse_indices_if_due(now_npt=dt.datetime(2026, 12, 23, 14, 55, tzinfo=npt))
     assert r_early["skipped"] is True and r_early["reason"] == "before_market_close"
 
+    # 3b. Manual Check Updates cutoff at 3:40 PM NPT -> 15:15 skipped, 15:40 allowed
+    r_manual_early = cal_mod.sync_nepse_indices_if_due(
+        now_npt=dt.datetime(2026, 12, 23, 15, 15, tzinfo=npt),
+        after_close_time=(15, 40),
+    )
+    assert r_manual_early["skipped"] is True and r_manual_early["reason"] == "before_market_close"
+    assert r_manual_early["eligible_after_npt"] == "15:40"
+
     # 4. Trading day after 3:05 PM NPT (Wednesday 2026-12-23 15:05) -> syncs 20 recent days
     r_sync = cal_mod.sync_nepse_indices_if_due(now_npt=dt.datetime(2026, 12, 23, 15, 5, tzinfo=npt))
     assert r_sync["synced"] is True and r_sync["rows_saved"] == 17

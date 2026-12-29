@@ -362,7 +362,8 @@ body {
   gap: 6px;
 }
 
-.field[hidden] {
+.field[hidden],
+.two-up[hidden] {
   display: none;
 }
 
@@ -1365,17 +1366,50 @@ input.input-error {
 .mobile-sort-btn {
   appearance: none;
   min-height: 36px;
-  padding: 6px 12px;
+  padding: 6px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--panel-alt);
   color: var(--text-2);
   font-family: inherit;
-  font-size: 0.78rem;
+  font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+@media (max-width: 759px) {
+  .dividends-toolbar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .dividends-toolbar .search-input {
+    grid-column: 1 / -1;
+    width: 100%;
+    flex: none;
+  }
+
+  .dividends-toolbar .seg-switch {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+
+  .dividends-toolbar .mobile-sort-btn {
+    width: 100%;
+    min-width: 0;
+    padding: 6px 8px;
+    font-size: 0.74rem;
+    min-height: 36px;
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 .mobile-sort-btn[hidden] {

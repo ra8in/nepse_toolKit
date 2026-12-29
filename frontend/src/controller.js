@@ -27,6 +27,9 @@ export function createToolkitController({ navigate }) {
     adjustment: {
       type: "bonus",
     },
+    dividend: {
+      mode: "dividend", // 'dividend' | 'right'
+    },
     avgRows: [{ id: 1, qty: "", price: "", lot_type: "buy" }],
     nextRowId: 2,
     dividends: {
@@ -35,7 +38,7 @@ export function createToolkitController({ navigate }) {
       reloadedAt: null,
       loadError: false,
       filterType: "dividends",
-      bookCloseSort: "none", // 'none' | 'soon' | 'open'
+      bookCloseSort: "none", // 'none' | 'today' | 'soon' | 'open'
       announcedFilter: "none", // 'none' | 'today' | 'week'
       search: "",
       page: 1,
@@ -162,6 +165,8 @@ export function createToolkitController({ navigate }) {
     const resolvedFace = resolveFaceValue(faceValue);
     form.querySelector('[name="bonus_percent"]').value = String(Number(bonus) || 0);
     form.querySelector('[name="cash_percent"]').value = String(Number(cash) || 0);
+    const rightInput = form.querySelector('[name="right_percent"]');
+    if (rightInput) rightInput.value = String(Number(rightForAdj) || 0);
     form.querySelector('[name="face_value"]').value = String(resolvedFace);
     clearErrors(form, document.getElementById("error-banner-dividend"));
 
@@ -769,9 +774,46 @@ export function createToolkitController({ navigate }) {
     }
   }
 
-  // --- 3. DIVIDEND ---
+  // --- 3. DIVIDEND & RIGHT ---
+  function syncDividendModeUI() {
+    const isRight = state.dividend.mode === "right";
+    document.querySelectorAll("[data-div-calc-mode]").forEach((btn) => {
+      const active = btn.dataset.divCalcMode === state.dividend.mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    const bonusCashWrap = document.getElementById("div-bonus-cash-wrap");
+    const rightWrap = document.getElementById("div-right-wrap");
+    const submitBtn = document.getElementById("submit-dividend");
+    const faceLabel = document.querySelector('label[for="div-face"]');
+    if (bonusCashWrap) bonusCashWrap.hidden = isRight;
+    if (rightWrap) rightWrap.hidden = !isRight;
+    if (faceLabel) {
+      faceLabel.textContent = isRight ? "Issue Price" : "Par / Face Value";
+    }
+    if (submitBtn) {
+      submitBtn.textContent = isRight ? "Calculate Right Shares" : "Calculate Dividend";
+    }
+  }
+
   function renderDividendStandby() {
-    document.getElementById("result-dividend").innerHTML = `
+    const isRight = state.dividend.mode === "right";
+    document.getElementById("result-dividend").innerHTML = isRight
+      ? `
+      <div class="standby">
+        <div>
+          <div class="standby-eyebrow">Right Share Entitlement</div>
+          <h2 class="standby-title">Eligible shares &amp; application cost</h2>
+          <p class="standby-desc">Calculates whole right shares you can apply for, ineligible fractional remainder, and total cost at issue price (no tax or brokerage).</p>
+        </div>
+        <div class="formula-box">
+          <div class="formula-row"><span>Eligible Shares</span><span>Floor(Held × Right%)</span></div>
+          <div class="formula-row"><span>Cost to Apply</span><span>Eligible Shares × Issue Price</span></div>
+          <div class="formula-row"><span>Tax / Fee</span><span>None (0%)</span></div>
+        </div>
+      </div>
+    `
+      : `
       <div class="standby">
         <div>
           <div class="standby-eyebrow">Dividend &amp; Withholding Tax</div>
@@ -788,6 +830,56 @@ export function createToolkitController({ navigate }) {
   }
 
   function renderDividendResult(data) {
+    if (state.dividend.mode === "right") {
+      const rightFracNote =
+        data.fractional_right_units > 0
+          ? ` (${formatShares(data.fractional_right_units)} frac. ineligible)`
+          : "";
+      document.getElementById("result-dividend").innerHTML = `
+        <div class="kpi-head">
+          <span class="kpi-eyebrow">Eligible Right Shares</span>
+          <span class="kpi-tag">No tax / brokerage</span>
+        </div>
+        <div class="kpi-value positive">${formatShares(data.whole_right_units)} kitta</div>
+
+        <div class="kpi-strip">
+          <div>
+            <span class="strip-item-label">Amount Payable</span>
+            <span class="strip-item-val">${formatRs(data.right_shares_cost)}</span>
+          </div>
+          <div>
+            <span class="strip-item-label">Shares After Allotment</span>
+            <span class="strip-item-val positive">${formatShares(data.qty + data.whole_right_units)} kitta</span>
+          </div>
+        </div>
+
+        <dl class="ledger">
+          <div class="ledger-row">
+            <dt>Current Holding</dt>
+            <dd>${formatShares(data.qty)} kitta</dd>
+          </div>
+          <div class="ledger-row">
+            <dt>Right Ratio (${data.right_percent}%)</dt>
+            <dd>${formatShares(data.right_units)}${escapeHtml(rightFracNote)}</dd>
+          </div>
+          <div class="ledger-row">
+            <dt>Issue Price</dt>
+            <dd>Rs ${Number(data.face_value).toFixed(2)}</dd>
+          </div>
+          <div class="ledger-row total pos">
+            <dt>Total Payable for ${data.whole_right_units} Right Shares</dt>
+            <dd>${formatRs(data.right_shares_cost)}</dd>
+          </div>
+        </dl>
+        ${
+          data.fractional_right_units > 0
+            ? '<p class="ledger-note">NEPSE right shares are allotted in whole units only — fractional right shares cannot be applied for.</p>'
+            : ""
+        }
+      `;
+      return;
+    }
+
     const hasShortfall = data.payable_by_user > 0;
     const bonusFracNote =
       data.fractional_bonus_units > 0
@@ -844,17 +936,35 @@ export function createToolkitController({ navigate }) {
     const form = document.getElementById("form-dividend");
     const banner = document.getElementById("error-banner-dividend");
     const submitBtn = document.getElementById("submit-dividend");
+    const isRight = state.dividend.mode === "right";
 
     const qtyRes = parseField(form, "qty", { label: "Quantity held", integer: true, allowZero: false });
-    const bonusRes = parseField(form, "bonus_percent", { label: "Bonus share %", integer: false, allowZero: true });
-    const cashRes = parseField(form, "cash_percent", { label: "Cash dividend %", integer: false, allowZero: true });
     const faceRes = parseField(form, "face_value", { label: "Face value", integer: false, allowZero: false });
 
     const errors = {};
     if (qtyRes.error) errors.qty = qtyRes.error;
-    if (bonusRes.error) errors.bonus_percent = bonusRes.error;
-    if (cashRes.error) errors.cash_percent = cashRes.error;
     if (faceRes.error) errors.face_value = faceRes.error;
+
+    const payload = {
+      qty: qtyRes.value,
+      bonus_percent: 0,
+      cash_percent: 0,
+      right_percent: 0,
+      face_value: faceRes.value,
+    };
+
+    if (isRight) {
+      const rightRes = parseField(form, "right_percent", { label: "Right share %", integer: false, allowZero: true });
+      if (rightRes.error) errors.right_percent = rightRes.error;
+      payload.right_percent = rightRes.value;
+    } else {
+      const bonusRes = parseField(form, "bonus_percent", { label: "Bonus share %", integer: false, allowZero: true });
+      const cashRes = parseField(form, "cash_percent", { label: "Cash dividend %", integer: false, allowZero: true });
+      if (bonusRes.error) errors.bonus_percent = bonusRes.error;
+      if (cashRes.error) errors.cash_percent = cashRes.error;
+      payload.bonus_percent = bonusRes.value;
+      payload.cash_percent = cashRes.value;
+    }
 
     if (Object.keys(errors).length > 0) {
       if (silentOnIncomplete && Object.values(errors).some((m) => m.includes("required"))) {
@@ -869,12 +979,7 @@ export function createToolkitController({ navigate }) {
     clearErrors(form, banner);
     submitBtn.disabled = true;
     try {
-      const result = await postJson("/api/dividend", {
-        qty: qtyRes.value,
-        bonus_percent: bonusRes.value,
-        cash_percent: cashRes.value,
-        face_value: faceRes.value,
-      });
+      const result = await postJson("/api/dividend", payload);
       renderDividendResult(result);
     } catch (err) {
       showFieldErrors(form, banner, err.errors, err.message);
@@ -1285,6 +1390,13 @@ export function createToolkitController({ navigate }) {
       const today = getNepalTodayYmd();
       const activeList = list.filter((item) => {
         const bc = item.book_close_date || "";
+        const ltd = item.last_trading_day || "";
+        if (sortMode === "today") {
+          return Boolean(bc && bc === today);
+        }
+        if (sortMode === "lastday") {
+          return Boolean(ltd && ltd === today);
+        }
         if (sortMode === "soon") {
           return Boolean(bc && bc >= today);
         }
@@ -1318,7 +1430,7 @@ export function createToolkitController({ navigate }) {
   }
 
   function cycleBookCloseSort() {
-    const order = ["none", "soon", "open"];
+    const order = ["none", "today", "lastday", "soon", "open"];
     const nextIdx = (order.indexOf(state.dividends.bookCloseSort) + 1) % order.length;
     state.dividends.bookCloseSort = order[nextIdx];
     state.dividends.page = 1;
@@ -1335,6 +1447,24 @@ export function createToolkitController({ navigate }) {
 
   function getBookCloseSortUi() {
     const mode = state.dividends.bookCloseSort;
+    if (mode === "today") {
+      return {
+        label: '<span>Book Close</span><span class="sort-pill">Today</span>',
+        mobileLabel: "Book Close: Today",
+        ariaSort: "ascending",
+        active: true,
+        title: "Book Close today only (click for Last Day)",
+      };
+    }
+    if (mode === "lastday") {
+      return {
+        label: '<span>Book Close</span><span class="sort-pill">Last Day</span>',
+        mobileLabel: "Book Close: Last Day",
+        ariaSort: "ascending",
+        active: true,
+        title: "Last trading day today before Book Close (click for Soonest)",
+      };
+    }
     if (mode === "soon") {
       return {
         label: '<span>Book Close</span><span class="sort-pill">Soon &#8593;</span>',
@@ -1355,10 +1485,10 @@ export function createToolkitController({ navigate }) {
     }
     return {
       label: '<span>Book Close</span><span class="sort-pill">Sort &#8597;</span>',
-      mobileLabel: "Book Close: Sort &#8597;",
+      mobileLabel: "Book Close &#8597;",
       ariaSort: "none",
       active: false,
-      title: "Filter Book Close (Soon / All Open)",
+      title: "Filter Book Close (Today / Last Day / Soon / All Open)",
     };
   }
 
@@ -1416,12 +1546,14 @@ export function createToolkitController({ navigate }) {
     }
   }
 
-  function openDividendCalculator(row) {
+  function openDividendCalculator(row, { mode = "dividend" } = {}) {
     const bonus = Number(row.bonus_percent) || 0;
     const faceValue = resolveFaceValue(row.face_value);
     const cash = resolveDividendCashPercent(row, faceValue);
     const right = Number(row.right_percent) || 0;
     const ltp = Number(row.ltp) || 0;
+    state.dividend.mode = mode === "right" ? "right" : "dividend";
+    syncDividendModeUI();
     applyDividendPrefill({ bonus, cash, ltp, faceValue, bonusForAdj: bonus, rightForAdj: right });
     switchTab("dividend");
     const qtyInput = document.querySelector('#form-dividend [name="qty"]');
@@ -1441,6 +1573,68 @@ export function createToolkitController({ navigate }) {
     if (!(ltp > 0)) {
       document.querySelector('#form-adjustment [name="ltp"]')?.focus();
     }
+  }
+
+  function openSortFilterMenu(triggerBtn, kind) {
+    const menu = ensureRowActionMenu();
+    if (activeMenuTrigger === triggerBtn && !menu.hidden) {
+      closeRowActionMenu();
+      return;
+    }
+
+    closeRowActionMenu();
+    activeMenuTrigger = triggerBtn;
+    triggerBtn.setAttribute("aria-expanded", "true");
+    triggerBtn.classList.add("open");
+
+    const isBookClose = kind === "bookclose";
+    const current = isBookClose ? state.dividends.bookCloseSort : state.dividends.announcedFilter;
+    const headText = isBookClose ? "Book Close" : "Announced";
+    const options = isBookClose
+      ? [
+          { value: "today", label: "Today" },
+          { value: "lastday", label: "Last Day" },
+          { value: "soon", label: "Soon" },
+          { value: "open", label: "All Open" },
+        ]
+      : [
+          { value: "today", label: "Today" },
+          { value: "week", label: "This Week" },
+        ];
+
+    menu.innerHTML = `
+      <div class="row-menu-head">${headText}</div>
+      ${options
+        .map((opt) => {
+          const active = current === opt.value;
+          return `<button type="button" class="row-menu-item${active ? " primary" : ""}" role="menuitemradio" aria-checked="${active}" data-filter-value="${opt.value}"><span>${opt.label}</span>${active ? '<span class="menu-pct">&#10003;</span>' : ""}</button>`;
+        })
+        .join("")}
+    `;
+
+    menu.querySelectorAll("[data-filter-value]").forEach((optBtn) => {
+      optBtn.addEventListener("click", () => {
+        const val = optBtn.getAttribute("data-filter-value");
+        closeRowActionMenu();
+        if (isBookClose) {
+          state.dividends.bookCloseSort = current === val ? "none" : val;
+        } else {
+          state.dividends.announcedFilter = current === val ? "none" : val;
+        }
+        state.dividends.page = 1;
+        renderDividendsList();
+      });
+    });
+
+    menu.hidden = false;
+    const rect = triggerBtn.getBoundingClientRect();
+    const menuW = menu.offsetWidth || 180;
+    const menuH = menu.offsetHeight || 110;
+    const left = Math.max(12, Math.min(rect.right - menuW, window.innerWidth - menuW - 12));
+    const fitsBelow = rect.bottom + 6 + menuH <= window.innerHeight - 12;
+    const top = fitsBelow ? rect.bottom + 6 : Math.max(12, rect.top - menuH - 6);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
   }
 
   function openRowActionMenu(triggerBtn, row, { isRightTab = false } = {}) {
@@ -1465,8 +1659,8 @@ export function createToolkitController({ navigate }) {
     if (isRightTab) {
       if (right > 0) {
         items.push(`<button type="button" class="row-menu-item primary" role="menuitem" data-menu-action="adjust-right"><span>Adjust Right Price</span><span class="menu-pct">${right.toFixed(2)}%</span></button>`);
-      }
-      if (bonus > 0 || cash > 0 || isDividendRow(row)) {
+        items.push(`<button type="button" class="row-menu-item" role="menuitem" data-menu-action="right-shares"><span>Calculate Right Shares</span><span class="menu-pct">${right.toFixed(2)}%</span></button>`);
+      } else if (bonus > 0 || cash > 0 || isDividendRow(row)) {
         items.push(`<button type="button" class="row-menu-item" role="menuitem" data-menu-action="dividend"><span>Calculate Dividend</span></button>`);
       }
     } else {
@@ -1491,7 +1685,9 @@ export function createToolkitController({ navigate }) {
         const action = actionBtn.getAttribute("data-menu-action");
         closeRowActionMenu();
         if (action === "dividend") {
-          openDividendCalculator(row);
+          openDividendCalculator(row, { mode: "dividend" });
+        } else if (action === "right-shares") {
+          openDividendCalculator(row, { mode: "right" });
         } else if (action === "adjust-bonus") {
           openAdjustmentCalculator(row, "bonus");
         } else if (action === "adjust-right") {
@@ -1778,9 +1974,19 @@ export function createToolkitController({ navigate }) {
 
     container.querySelectorAll("[data-sort-bookclose]").forEach((btn) => {
       btn.addEventListener("click", cycleBookCloseSort);
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openSortFilterMenu(btn, "bookclose");
+      });
     });
     container.querySelectorAll("[data-sort-announced]").forEach((btn) => {
       btn.addEventListener("click", cycleAnnouncedFilter);
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openSortFilterMenu(btn, "announced");
+      });
     });
 
     container.querySelectorAll("[data-div-page]").forEach((btn) => {
@@ -2107,8 +2313,17 @@ export function createToolkitController({ navigate }) {
     }
   });
 
-  // Dividend
+  // Dividend & Right
   const divForm = document.getElementById("form-dividend");
+  document.querySelectorAll("[data-div-calc-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.dividend.mode = btn.dataset.divCalcMode === "right" ? "right" : "dividend";
+      syncDividendModeUI();
+      clearErrors(divForm, document.getElementById("error-banner-dividend"));
+      renderDividendStandby();
+      runDividend({ silentOnIncomplete: true });
+    });
+  });
   divForm.addEventListener("submit", (e) => {
     e.preventDefault();
     runDividend({ silentOnIncomplete: false });
@@ -2193,6 +2408,8 @@ export function createToolkitController({ navigate }) {
     divForm.querySelector('[name="qty"]').value = "";
     divForm.querySelector('[name="bonus_percent"]').value = "0";
     divForm.querySelector('[name="cash_percent"]').value = "0";
+    const rightVal = divForm.querySelector('[name="right_percent"]');
+    if (rightVal) rightVal.value = "0";
     divForm.querySelector('[name="face_value"]').value = "100";
     clearErrors(divForm, document.getElementById("error-banner-dividend"));
     renderDividendStandby();
@@ -2226,7 +2443,17 @@ export function createToolkitController({ navigate }) {
   });
 
   document.querySelector(".mobile-sort-btn[data-sort-bookclose]")?.addEventListener("click", cycleBookCloseSort);
+  document.querySelector(".mobile-sort-btn[data-sort-bookclose]")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openSortFilterMenu(e.currentTarget, "bookclose");
+  });
   document.querySelector(".mobile-sort-btn[data-sort-announced]")?.addEventListener("click", cycleAnnouncedFilter);
+  document.querySelector(".mobile-sort-btn[data-sort-announced]")?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openSortFilterMenu(e.currentTarget, "announced");
+  });
 
   document.addEventListener("click", (e) => {
     const menu = document.getElementById("row-action-menu");

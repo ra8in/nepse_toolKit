@@ -505,12 +505,13 @@ async def post_reload_dividends(
                 tags,
                 public_origin=_public_origin_from_request(request),
             )
-        # Also run daily NEPSE index sync once per trading day after 3:05 PM NPT.
+        # Also run daily NEPSE index sync once per trading day after 3:40 PM NPT.
         try:
             indices_sync = await asyncio.wait_for(
                 asyncio.to_thread(
                     sync_nepse_indices_if_due,
                     require_after_close=True,
+                    after_close_time=(15, 40),
                     use_live_holidays=False,
                 ),
                 timeout=LIVE_FETCH_TIMEOUT_SECONDS,

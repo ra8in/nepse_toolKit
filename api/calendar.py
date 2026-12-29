@@ -239,11 +239,12 @@ def sync_nepse_indices_if_due(
     now_npt: datetime | None = None,
     force: bool = False,
     require_after_close: bool = True,
+    after_close_time: tuple[int, int] = (15, 5),
     size: int = 20,
     limit: int = 1,
     use_live_holidays: bool = False,
 ) -> dict[str, Any]:
-    """Sync recent NEPSE index OHLCV rows once per trading day after 3:05 PM NPT.
+    """Sync recent NEPSE index OHLCV rows once per trading day after the cutoff NPT time.
 
     Fetching the latest ~20 trading days automatically backfills any missed days.
     """
@@ -265,12 +266,13 @@ def sync_nepse_indices_if_due(
                 "reason": reason,
                 "date": today_iso,
             }
-        if require_after_close and (now.hour, now.minute) < (15, 5):
+        if require_after_close and (now.hour, now.minute) < after_close_time:
             return {
                 "synced": False,
                 "skipped": True,
                 "reason": "before_market_close",
                 "date": today_iso,
+                "eligible_after_npt": f"{after_close_time[0]:02d}:{after_close_time[1]:02d}",
             }
         latest_rows = load_index_history(NEPSE_MAIN_INDEX_ID, limit=1)
         latest_date = str(latest_rows[0]["business_date"]) if latest_rows else None

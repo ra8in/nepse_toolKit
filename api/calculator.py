@@ -433,17 +433,18 @@ def calculate_adjustment(req: AdjustmentRequest) -> AdjustmentResponse:
     )
 
 
-# --- 3. DIVIDEND CALCULATOR (BONUS + CASH ONLY) ---
+# --- 3. DIVIDEND & RIGHT SHARE CALCULATOR ---
 
 
 class DividendRequest(BaseModel):
-    """Input payload for NEPSE Dividend & Tax calculator."""
+    """Input payload for NEPSE Dividend, Right Share & Tax calculator."""
 
     model_config = ConfigDict(extra="forbid")
 
     qty: int
     bonus_percent: Decimal = Field(default=Decimal("0"))
     cash_percent: Decimal = Field(default=Decimal("0"))
+    right_percent: Decimal = Field(default=Decimal("0"))
     face_value: Decimal = Field(default=Decimal("100"))
 
     @field_validator("qty", mode="before")
@@ -461,6 +462,11 @@ class DividendRequest(BaseModel):
     def validate_cash_percent(cls, v: Any) -> Decimal:
         return _parse_decimal(v, "Cash dividend %", allow_zero=True, maximum=MAX_PCT)
 
+    @field_validator("right_percent", mode="before")
+    @classmethod
+    def validate_right_percent(cls, v: Any) -> Decimal:
+        return _parse_decimal(v, "Right share %", allow_zero=True, maximum=MAX_PCT)
+
     @field_validator("face_value", mode="before")
     @classmethod
     def validate_face_value(cls, v: Any) -> Decimal:
@@ -468,29 +474,45 @@ class DividendRequest(BaseModel):
 
 
 class DividendResponse(BaseModel):
-    """Output payload for NEPSE Dividend & Tax calculator."""
+    """Output payload for NEPSE Dividend, Right Share & Tax calculator."""
 
     qty: int
     bonus_percent: float
     cash_percent: float
+    right_percent: float = 0.0
     face_value: float
     bonus_units: float
     whole_bonus_units: int
     fractional_bonus_units: float
+    right_units: float = 0.0
+    whole_right_units: int = 0
+    fractional_right_units: float = 0.0
+    right_shares_cost: float = 0.0
+    total_shares_after: int = 0
     gross_cash: float
     tax_on_cash: float
     tax_on_bonus: float
     total_tax: float
     net_cash_receivable: float
     payable_by_user: float
+    net_cash_after_right: float = 0.0
+    total_cash_payable_with_right: float = 0.0
 
 
 def calculate_dividend(req: DividendRequest) -> DividendResponse:
-    """Calculate bonus units, 5% tax on cash & bonus shares, and net cash or tax shortfall."""
-    qty_dec = Decimal(req.qty)
+    """Calculate bonus shares, cash dividend, 5% tax, and eligible right-share entitlement/cost."""
+    qty = req.qty
+    qty_dec = Decimal(qty)
+
     bonus_units_exact = qty_dec * (req.bonus_percent / Decimal("100"))
     whole_bonus = int(bonus_units_exact)
     fractional_bonus = bonus_units_exact - Decimal(whole_bonus)
+
+    # NEPSE/SEBON rule: right shares are allotted in whole units only (no fractional right application).
+    right_units_exact = qty_dec * (req.right_percent / Decimal("100"))
+    whole_right = int(right_units_exact)
+    fractional_right = right_units_exact - Decimal(whole_right)
+    right_shares_cost = round_money(Decimal(whole_right) * req.face_value)
 
     gross_cash = round_money(qty_dec * req.face_value * (req.cash_percent / Decimal("100")))
     tax_on_cash = round_money(gross_cash * DIVIDEND_TAX_RATE)
@@ -501,20 +523,33 @@ def calculate_dividend(req: DividendRequest) -> DividendResponse:
     net_cash_receivable = max(Decimal("0.00"), net_balance)
     payable_by_user = max(Decimal("0.00"), -net_balance)
 
+    net_after_right_balance = net_balance - right_shares_cost
+    net_cash_after_right = max(Decimal("0.00"), net_after_right_balance)
+    total_cash_payable_with_right = max(Decimal("0.00"), -net_after_right_balance)
+    total_shares_after = qty + whole_bonus + whole_right
+
     return DividendResponse(
-        qty=req.qty,
+        qty=qty,
         bonus_percent=float(round_qty(req.bonus_percent)),
         cash_percent=float(round_qty(req.cash_percent)),
+        right_percent=float(round_qty(req.right_percent)),
         face_value=float(round_money(req.face_value)),
         bonus_units=float(round_qty(bonus_units_exact)),
         whole_bonus_units=whole_bonus,
         fractional_bonus_units=float(round_qty(fractional_bonus)),
+        right_units=float(round_qty(right_units_exact)),
+        whole_right_units=whole_right,
+        fractional_right_units=float(round_qty(fractional_right)),
+        right_shares_cost=float(right_shares_cost),
+        total_shares_after=total_shares_after,
         gross_cash=float(gross_cash),
         tax_on_cash=float(tax_on_cash),
         tax_on_bonus=float(tax_on_bonus),
         total_tax=float(total_tax),
         net_cash_receivable=float(net_cash_receivable),
         payable_by_user=float(payable_by_user),
+        net_cash_after_right=float(net_cash_after_right),
+        total_cash_payable_with_right=float(total_cash_payable_with_right),
     )
 
 
