@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router";
 
 const BS_MONTHS = [
   "Baisakh",
@@ -209,6 +210,8 @@ function withCurrentYearOption(baseOptions, currentYear) {
 }
 
 export function CalendarPage() {
+  const navigate = useNavigate();
+  const [bottomTab, setBottomTab] = useState("holidays");
   const [query, setQuery] = useState({ mode: "bs", year: null, month: null });
   const [state, setState] = useState({
     data: null,
@@ -575,9 +578,25 @@ export function CalendarPage() {
                     <span className="cal-bs-day">{primaryDay}</span>
                   </div>
 
-                  {pctLabel ? (
+                  {pctLabel || day.issues?.length > 0 ? (
                     <div className="cal-cell-foot">
-                      <span className="cal-nepse-pct">{pctLabel}</span>
+                      {day.issues?.length > 0 ? (
+                        <span
+                          className="cal-issue-dot-wrap"
+                          aria-label={`${day.issues.length} public issue event${day.issues.length === 1 ? "" : "s"}`}
+                        >
+                          {day.issues.slice(0, 6).map((ev, dotIdx) => (
+                            <i
+                              key={`${ev.symbol}-${ev.issue_category}-${dotIdx}`}
+                              className={`cal-issue-dot is-${ev.event}`}
+                              aria-hidden="true"
+                            />
+                          ))}
+                        </span>
+                      ) : null}
+                      {pctLabel ? (
+                        <span className="cal-nepse-pct">{pctLabel}</span>
+                      ) : null}
                     </div>
                   ) : null}
                 </button>
@@ -635,30 +654,83 @@ export function CalendarPage() {
               </span>
             </div>
 
-            {selectedDay.nepse && (
-              <div className="cal-detail-ohlcv">
-                <span>
-                  NEPSE <strong>{formatNumber(selectedDay.nepse.close)}</strong>{" "}
-                  <span
-                    className={
-                      (selectedDay.nepse.change ?? 0) > 0
-                        ? "is-up"
-                        : (selectedDay.nepse.change ?? 0) < 0
-                          ? "is-down"
-                          : ""
-                    }
-                  >
-                    {formatSigned(selectedDay.nepse.change)} (
-                    {formatSigned(selectedDay.nepse.percent_change)}%)
-                  </span>
-                </span>
-                <span className="cal-detail-sep">·</span>
-                <span>O {formatNumber(selectedDay.nepse.open)}</span>
-                <span>H {formatNumber(selectedDay.nepse.high)}</span>
-                <span>L {formatNumber(selectedDay.nepse.low)}</span>
-                <span>Vol {formatCompactVolume(selectedDay.nepse.volume)}</span>
-              </div>
-            )}
+            <div className="cal-detail-boxes">
+              {selectedDay.nepse && (
+                <div className="cal-detail-box">
+                  <div className="cal-detail-box-head">
+                    <span className="cal-detail-box-title">Market</span>
+                    <span className="cal-detail-box-nepse">
+                      NEPSE <strong>{formatNumber(selectedDay.nepse.close)}</strong>{" "}
+                      <span
+                        className={
+                          (selectedDay.nepse.change ?? 0) > 0
+                            ? "is-up"
+                            : (selectedDay.nepse.change ?? 0) < 0
+                              ? "is-down"
+                              : ""
+                        }
+                      >
+                        {formatSigned(selectedDay.nepse.change)} (
+                        {formatSigned(selectedDay.nepse.percent_change)}%)
+                      </span>
+                    </span>
+                  </div>
+                  <div className="cal-ohlcv-grid">
+                    <div className="cal-ohlcv-item">
+                      <span className="cal-ohlcv-label">Open</span>
+                      <span className="cal-ohlcv-val">{formatNumber(selectedDay.nepse.open)}</span>
+                    </div>
+                    <div className="cal-ohlcv-item">
+                      <span className="cal-ohlcv-label">High</span>
+                      <span className="cal-ohlcv-val">{formatNumber(selectedDay.nepse.high)}</span>
+                    </div>
+                    <div className="cal-ohlcv-item">
+                      <span className="cal-ohlcv-label">Low</span>
+                      <span className="cal-ohlcv-val">{formatNumber(selectedDay.nepse.low)}</span>
+                    </div>
+                    <div className="cal-ohlcv-item">
+                      <span className="cal-ohlcv-label">Volume</span>
+                      <span className="cal-ohlcv-val">
+                        {formatCompactVolume(selectedDay.nepse.volume)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {selectedDay.issues?.length > 0 && (
+                <div className="cal-detail-box">
+                  <div className="cal-detail-box-head">
+                    <span className="cal-detail-box-title">Public Issues</span>
+                    <span className="cal-holidays-count">
+                      {selectedDay.issues.length}
+                    </span>
+                  </div>
+                  <div className="cal-detail-issues">
+                    {selectedDay.issues.map((ev, idx) => (
+                      <button
+                        key={`${ev.symbol}-${ev.issue_category}-${ev.event}-${idx}`}
+                        type="button"
+                        className={`cal-detail-issue-pill is-${ev.event}`}
+                        onClick={() => navigate(`/public-issues/${encodeURIComponent(ev.symbol)}`)}
+                      >
+                        <i className={`cal-issue-dot is-${ev.event}`} />
+                        <span>
+                          {ev.company_name} ({ev.issue_category})
+                        </span>
+                        <span className="cal-issue-ev-label">
+                          {ev.event === "close"
+                            ? "Closes"
+                            : ev.event === "ongoing"
+                              ? "Active"
+                              : "Opens"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -679,57 +751,172 @@ export function CalendarPage() {
             <i className="cal-swatch cal-swatch-today" aria-hidden="true" />
             Today
           </span>
+          <span className="cal-legend-item">
+            <i className="cal-issue-dot is-open" aria-hidden="true" />
+            Open
+          </span>
+          <span className="cal-legend-item">
+            <i className="cal-issue-dot is-ongoing" aria-hidden="true" />
+            Ongoing
+          </span>
+          <span className="cal-legend-item">
+            <i className="cal-issue-dot is-close" aria-hidden="true" />
+            Close
+          </span>
         </div>
       </div>
 
       {data && (
         <div className="panel cal-holidays-card">
-          <div className="cal-holidays-head">
-            <h3>
-              NEPSE Public Holidays in {data.month_name_en} {data.year}
-            </h3>
-            <span className="cal-holidays-count">
-              {data.holidays.length}{" "}
-              {data.holidays.length === 1 ? "holiday" : "holidays"}
-            </span>
+          <div className="cal-bottom-tabs" role="tablist" aria-label="Month details">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={bottomTab === "holidays"}
+              className={`cal-bottom-tab${bottomTab === "holidays" ? " active" : ""}`}
+              onClick={() => setBottomTab("holidays")}
+            >
+              <span>Holidays</span>
+              <span className="cal-bottom-tab-count">{data.holidays.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={bottomTab === "issues"}
+              className={`cal-bottom-tab${bottomTab === "issues" ? " active" : ""}`}
+              onClick={() => setBottomTab("issues")}
+            >
+              <span>Public Issues</span>
+              <span className="cal-bottom-tab-count">{(data.issues || []).length}</span>
+            </button>
           </div>
 
-          {data.holidays.length === 0 ? (
+          {bottomTab === "holidays" ? (
+            data.holidays.length === 0 ? (
+              <p className="cal-holidays-empty">
+                No official NEPSE public holidays listed for {data.month_name_en} {data.year} (excluding weekly Sat/Sun closures).
+              </p>
+            ) : (
+              <div className="cal-holidays-list">
+                {data.holidays.map((item) => (
+                  <div key={`${item.ad_date}-${item.name}`} className="cal-holiday-row">
+                    {isAdMode ? (
+                      <>
+                        <div className="cal-holiday-primary">
+                          <span className="cal-holiday-day">{item.ad_label}</span>
+                          <span className="cal-holiday-sub">{item.weekday_en}</span>
+                        </div>
+                        <div className="cal-holiday-secondary">
+                          <span>{item.bs_label} BS</span>
+                          <span className="cal-holiday-sub">{item.bs_label_np}</span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="cal-holiday-primary">
+                          <span className="cal-holiday-day">{item.bs_label}</span>
+                          <span className="cal-holiday-sub">{item.bs_label_np}</span>
+                        </div>
+                        <div className="cal-holiday-secondary cal-holiday-mono">
+                          <span>{item.ad_label}</span>
+                          <span className="cal-holiday-sub">{item.weekday_en}</span>
+                        </div>
+                      </>
+                    )}
+                    <div className="cal-holiday-name">
+                      {item.name}
+                      {item.is_weekend ? (
+                        <span className="cal-holiday-tag">Weekend</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : !(data.issues && data.issues.length > 0) ? (
             <p className="cal-holidays-empty">
-              No official NEPSE public holidays listed for {data.month_name_en} {data.year} (excluding weekly Sat/Sun closures).
+              No public issues active in {data.month_name_en} {data.year}.
             </p>
           ) : (
             <div className="cal-holidays-list">
-              {data.holidays.map((item) => (
-                <div key={`${item.ad_date}-${item.name}`} className="cal-holiday-row">
+              {data.issues.map((item) => (
+                <div
+                  key={`${item.symbol}-${item.issue_type}-${item.issue_category}-${item.opening_date}`}
+                  className="cal-holiday-row cal-issue-row"
+                >
                   {isAdMode ? (
                     <>
                       <div className="cal-holiday-primary">
-                        <span className="cal-holiday-day">{item.ad_label}</span>
-                        <span className="cal-holiday-sub">{item.weekday_en}</span>
+                        <span className="cal-issue-range">
+                          <span className="cal-issue-range-val">{item.opening_label_ad || item.opening_date}</span>
+                          {item.closing_label_ad ? (
+                            <>
+                              <span className="cal-issue-range-sep" aria-hidden="true">to</span>
+                              <span className="cal-issue-range-val">{item.closing_label_ad}</span>
+                            </>
+                          ) : null}
+                        </span>
+                        <span className="cal-holiday-sub">AD</span>
                       </div>
                       <div className="cal-holiday-secondary">
-                        <span>{item.bs_label} BS</span>
-                        <span className="cal-holiday-sub">{item.bs_label_np}</span>
+                        <span className="cal-issue-range is-sub">
+                          <span>{item.opening_label_bs}</span>
+                          {item.closing_label_bs ? (
+                            <>
+                              <span className="cal-issue-range-sep" aria-hidden="true">–</span>
+                              <span>{item.closing_label_bs}</span>
+                            </>
+                          ) : null}
+                          <span className="cal-issue-range-unit">BS</span>
+                        </span>
+                        <span className="cal-holiday-sub">
+                          {item.opening_label_bs_np}
+                          {item.closing_label_bs_np ? ` – ${item.closing_label_bs_np}` : ""}
+                        </span>
                       </div>
                     </>
                   ) : (
                     <>
                       <div className="cal-holiday-primary">
-                        <span className="cal-holiday-day">{item.bs_label}</span>
-                        <span className="cal-holiday-sub">{item.bs_label_np}</span>
+                        <span className="cal-issue-range">
+                          <span className="cal-issue-range-val">{item.opening_label_bs || item.opening_date}</span>
+                          {item.closing_label_bs ? (
+                            <>
+                              <span className="cal-issue-range-sep" aria-hidden="true">to</span>
+                              <span className="cal-issue-range-val">{item.closing_label_bs}</span>
+                            </>
+                          ) : null}
+                        </span>
+                        <span className="cal-holiday-sub">
+                          {item.opening_label_bs_np}
+                          {item.closing_label_bs_np ? ` – ${item.closing_label_bs_np}` : ""}
+                        </span>
                       </div>
                       <div className="cal-holiday-secondary cal-holiday-mono">
-                        <span>{item.ad_label}</span>
-                        <span className="cal-holiday-sub">{item.weekday_en}</span>
+                        <span className="cal-issue-range is-sub">
+                          <span>{item.opening_label_ad}</span>
+                          {item.closing_label_ad ? (
+                            <>
+                              <span className="cal-issue-range-sep" aria-hidden="true">–</span>
+                              <span>{item.closing_label_ad}</span>
+                            </>
+                          ) : null}
+                          <span className="cal-issue-range-unit">AD</span>
+                        </span>
                       </div>
                     </>
                   )}
-                  <div className="cal-holiday-name">
-                    {item.name}
-                    {item.is_weekend ? (
-                      <span className="cal-holiday-tag">Weekend</span>
-                    ) : null}
+                  <div className="cal-holiday-name cal-issue-name-cell">
+                    <button
+                      type="button"
+                      className="cal-issue-company-link"
+                      onClick={() => navigate(`/public-issues/${encodeURIComponent(item.symbol)}`)}
+                    >
+                      {item.company_name}
+                    </button>
+                    <span className={`cal-issue-cat-tag is-${item.issue_category}`}>
+                      {item.issue_category}
+                    </span>
                   </div>
                 </div>
               ))}

@@ -66,6 +66,12 @@
     { "source": "/home", "destination": "/index.html" },
     { "source": "/announcements", "destination": "/index.html" },
     { "source": "/calendar", "destination": "/index.html" },
+    { "source": "/sebon", "destination": "/index.html" },
+    { "source": "/sebon/:subpath*", "destination": "/index.html" },
+    { "source": "/approved/:symbol", "destination": "/index.html" },
+    { "source": "/public-issues", "destination": "/index.html" },
+    { "source": "/public-issues/:symbol", "destination": "/index.html" },
+    { "source": "/public-issue", "destination": "/index.html" },
     { "source": "/dividends", "destination": "/index.html" },
     { "source": "/latest-dividends", "destination": "/index.html" },
     { "source": "/company/:symbol", "destination": "/index.html" },
@@ -90,6 +96,11 @@
     "indices-close": {
       "schedule": "20 9 * * 1-5",
       "path": "/api/indices/cron",
+      "requestMethod": "POST"
+    },
+    "sebon-ipo-check": {
+      "schedule": "0 5 * * 1-5",
+      "path": "/api/sebon/cron?category=ipo",
       "requestMethod": "POST"
     }
   }

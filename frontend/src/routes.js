@@ -19,6 +19,42 @@ export function getRouteView(rawPath) {
   if (cleaned === "calendar") {
     return { page: "calendar", tab: "buysell" };
   }
+  if (cleaned === "public-issues" || cleaned === "public-issue") {
+    return { page: "public-issues", tab: "buysell" };
+  }
+  const publicIssueDetailMatch = cleaned.match(/^public-issues?\/([a-z0-9-]+)$/);
+  if (publicIssueDetailMatch) {
+    return {
+      page: "sebon-approved-detail",
+      tab: "buysell",
+      sebonCategory: "ipo",
+      symbol: publicIssueDetailMatch[1].toUpperCase(),
+    };
+  }
+  const shortApprovedMatch = cleaned.match(/^approved\/([a-z0-9-]+)$/);
+  if (shortApprovedMatch) {
+    return {
+      page: "sebon-approved-detail",
+      tab: "buysell",
+      sebonCategory: "ipo",
+      symbol: shortApprovedMatch[1].toUpperCase(),
+    };
+  }
+  const sebonApprovedMatch = cleaned.match(/^sebon\/([a-z0-9-]+)\/approved\/([a-z0-9-]+)$/);
+  if (sebonApprovedMatch) {
+    return {
+      page: "sebon-approved-detail",
+      tab: "buysell",
+      sebonCategory: sebonApprovedMatch[1],
+      symbol: sebonApprovedMatch[2].toUpperCase(),
+    };
+  }
+  const sebonMatch = cleaned.match(/^sebon(?:\/([a-z0-9-]+)(?:\/([a-z0-9-]+))?)?$/);
+  if (sebonMatch) {
+    const category = sebonMatch[1] || "ipo";
+    const feed = sebonMatch[2] === "approved" ? "approved" : "pipeline";
+    return { page: "sebon", tab: "buysell", sebonCategory: category, sebonFeed: feed };
+  }
   const companyMatch = cleaned.match(/^company\/([a-z0-9-]+)$/);
   if (companyMatch) {
     return { page: "company", tab: "buysell", symbol: companyMatch[1].toUpperCase() };

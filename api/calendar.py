@@ -409,6 +409,109 @@ def _get_ad_month_coords(
     return days_in_month, start_weekday, coords
 
 
+def _load_public_issues_for_month(
+    bs_dates_in_month: set[str],
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Load SEBON public issues opening or closing during the visible month (DB-only fields omitted)."""
+    if not database_configured() or not bs_dates_in_month:
+        return {}, []
+    try:
+        from api.db import _connect
+        from api.sebon.common import clean_company_name
+
+        min_bs = min(bs_dates_in_month)
+        max_bs = max(bs_dates_in_month)
+        with _connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT UPPER(symbol) AS symbol, company_name, issue_type,
+                       issue_category, opening_date, closing_date, units, location
+                FROM sebon_public_issues
+                WHERE (
+                    opening_date <> '' AND opening_date <= %s
+                    AND COALESCE(NULLIF(closing_date, ''), opening_date) >= %s
+                )
+                ORDER BY opening_date ASC, company_name ASC
+                """,
+                (max_bs, min_bs),
+            ).fetchall()
+    except Exception as exc:
+        logger.warning("Failed loading public issues for calendar: %s", exc)
+        return {}, []
+
+    by_bs_date: dict[str, list[dict[str, Any]]] = {}
+    month_issues: list[dict[str, Any]] = []
+
+    def _bs_ad_labels(bs_str: str) -> tuple[str, str, str]:
+        if not bs_str:
+            return "", "", ""
+        try:
+            y, m, d = [int(p) for p in bs_str.split("-")]
+            bs_label = f"{MONTHS_ENGLISH[m - 1]} {d}"
+            bs_label_np = f"{MONTHS_NEPALI[m - 1]} {to_devanagari(str(d))}"
+            ad_y, ad_m, ad_d = bs_to_ad(y, m, d)
+            ad_label = f"{_AD_MONTH_SHORT[ad_m - 1]} {ad_d}"
+            return bs_label, bs_label_np, ad_label
+        except Exception:
+            return bs_str, "", ""
+
+    for r in rows:
+        sym = str(r.get("symbol") or "").strip().upper()
+        name = clean_company_name(r.get("company_name") or sym)
+        itype = str(r.get("issue_type") or "ipo").strip().lower()
+        icat = str(r.get("issue_category") or "general").strip().lower()
+        open_d = str(r.get("opening_date") or "").strip()
+        close_d = str(r.get("closing_date") or "").strip()
+        units = float(r["units"]) if r.get("units") is not None else None
+        location = str(r.get("location") or "").strip()
+
+        effective_close = close_d or open_d
+        if open_d:
+            for bs_dt in sorted(bs_dates_in_month):
+                if bs_dt < open_d or bs_dt > effective_close:
+                    continue
+                if bs_dt == open_d:
+                    ev_type = "open"
+                elif bs_dt == effective_close:
+                    ev_type = "close"
+                else:
+                    ev_type = "ongoing"
+                by_bs_date.setdefault(bs_dt, []).append(
+                    {
+                        "symbol": sym,
+                        "company_name": name,
+                        "issue_type": itype,
+                        "issue_category": icat,
+                        "event": ev_type,
+                        "opening_date": open_d,
+                        "closing_date": close_d,
+                    }
+                )
+
+        o_bs, o_bs_np, o_ad = _bs_ad_labels(open_d)
+        c_bs, c_bs_np, c_ad = _bs_ad_labels(close_d)
+        month_issues.append(
+            {
+                "symbol": sym,
+                "company_name": name,
+                "issue_type": itype,
+                "issue_category": icat,
+                "opening_date": open_d,
+                "opening_label_bs": o_bs,
+                "opening_label_bs_np": o_bs_np,
+                "opening_label_ad": o_ad,
+                "closing_date": close_d,
+                "closing_label_bs": c_bs,
+                "closing_label_bs_np": c_bs_np,
+                "closing_label_ad": c_ad,
+                "units": units,
+                "location": location,
+            }
+        )
+
+    return by_bs_date, month_issues
+
+
 def build_calendar_month(
     year_bs: int | None = None,
     month_bs: int | None = None,
@@ -502,6 +605,9 @@ def build_calendar_month(
         if cal_mode == "bs":
             next_payload.update({"year_bs": next_year, "month_bs": next_month})
 
+    bs_dates_in_month = {f"{y_bs:04d}-{m_bs:02d}-{d_bs:02d}" for y_bs, m_bs, d_bs, *_ in day_coords}
+    issues_by_bs, month_issues = _load_public_issues_for_month(bs_dates_in_month)
+
     days: list[dict[str, Any]] = []
     holiday_items: list[dict[str, Any]] = []
     trading_days = 0
@@ -591,6 +697,7 @@ def build_calendar_month(
                 "is_today": is_today,
                 "is_past": is_past,
                 "nepse": nepse_data,
+                "issues": issues_by_bs.get(bs_iso, []),
             }
         )
 
@@ -664,5 +771,6 @@ def build_calendar_month(
             "month_percent_change": month_percent_change,
         },
         "holidays": holiday_items,
+        "issues": month_issues,
         "days": days,
     }

@@ -25,7 +25,7 @@ from api.db import load_local_env_defaults, sync_nepse_holidays  # noqa: E402
 
 load_local_env_defaults()
 
-from api.cache import redis_configured  # noqa: E402
+from api.cache import UpstashSnapshotCache, redis_configured  # noqa: E402
 from api.calendar import (  # noqa: E402
     build_calendar_month,
     clear_holiday_cache,
@@ -53,6 +53,20 @@ from api.dividends import (  # noqa: E402
     LIVE_FETCH_TIMEOUT_SECONDS,
     ReloadCooldownError,
 )
+from api.sebon.db import (  # noqa: E402
+    database_configured as sebon_database_configured,
+    get_snapshot_meta as get_sebon_snapshot_meta,
+    load_approved_company_detail as load_sebon_approved_company_detail,
+    load_approved_view as load_sebon_approved_view,
+    load_pipeline_view as load_sebon_pipeline_view,
+    load_public_issues_list as load_sebon_public_issues_list,
+)
+from api.sebon.service import (  # noqa: E402
+    sync_missing_public_issues,
+    sync_public_issues,
+    sync_sebon_category,
+)
+from api.sebon.sources import get_source_config as get_sebon_source_config  # noqa: E402
 
 app = FastAPI(
     title="NEPSE Toolkit API",
@@ -65,6 +79,10 @@ app = FastAPI(
 
 logger = logging.getLogger("nepse.api")
 dividend_service = DividendService()
+redis_cache = UpstashSnapshotCache()
+CALENDAR_REDIS_TTL_SECONDS = 30 * 60
+SEBON_REDIS_TTL_SECONDS = 6 * 60 * 60
+PUBLIC_ISSUES_REDIS_TTL_SECONDS = 60 * 60
 ANNOUNCEMENTS_CACHE_CONTROL = (
     "public, max-age=0, s-maxage=60, stale-while-revalidate=120"
 )
@@ -281,7 +299,7 @@ async def unexpected_exception_handler(request: Request, exc: Exception) -> JSON
 async def prevent_caching_update_responses(request: Request, call_next) -> Response:
     """Never cache manual or scheduled update results, including framework errors."""
     response = await call_next(request)
-    if request.url.path.rstrip("/") in {"/api/dividends/reload", "/api/dividends/cron"}:
+    if request.url.path.rstrip("/") in {"/api/dividends/reload", "/api/dividends/cron"} or request.url.path.rstrip("/").endswith("/check-updates"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -331,20 +349,37 @@ def post_averaging(payload: AveragingRequest) -> AveragingResponse:
 
 
 @app.get("/api/calendar")
-def get_nepse_calendar(
+async def get_nepse_calendar(
     mode: str = "bs",
     year: int | None = None,
     month: int | None = None,
 ) -> JSONResponse:
     """Return a BS- or AD-primary NEPSE calendar month with dual dates and official holidays."""
+    cache_key = f"nepse:calendar:v1:{mode.lower()}:{year or 'cur'}:{month or 'cur'}"
+    cached = await redis_cache.get_json(cache_key)
+    if isinstance(cached, dict):
+        return JSONResponse(
+            status_code=200,
+            content=cached,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=1800, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": "calendar",
+            },
+        )
     try:
-        payload = build_calendar_month(year=year, month=month, mode=mode)
+        payload = await asyncio.to_thread(
+            build_calendar_month,
+            year=year,
+            month=month,
+            mode=mode,
+        )
     except ValueError as exc:
         return JSONResponse(
             status_code=400,
             content={"message": str(exc)},
             headers={"Cache-Control": "no-store"},
         )
+    await redis_cache.set_json(cache_key, payload, ttl_seconds=CALENDAR_REDIS_TTL_SECONDS)
     return JSONResponse(
         status_code=200,
         content=payload,
@@ -365,6 +400,7 @@ async def run_calendar_cron(request: Request) -> JSONResponse:
     try:
         result = await asyncio.to_thread(sync_nepse_holidays, force=True)
         clear_holiday_cache()
+        await redis_cache.delete_by_prefix("nepse:calendar:v1:")
         await _refresh_edge_cache_and_snapshot(
             ["calendar"],
             public_origin=_public_origin_from_request(request),
@@ -405,6 +441,7 @@ async def run_indices_cron(
         )
         if result.get("synced"):
             clear_index_history_cache()
+            await redis_cache.delete_by_prefix("nepse:calendar:v1:")
             await _refresh_edge_cache_and_snapshot(
                 ["calendar"],
                 public_origin=_public_origin_from_request(request),
@@ -608,6 +645,381 @@ async def run_dividends_cron(request: Request) -> JSONResponse:
         )
 
 
+PUBLIC_ISSUES_CHECK_COOLDOWN_SECONDS = 60
+_public_issues_last_checked: dict[str, float] = {}
+
+
+@app.post("/api/public-issues/check-updates")
+async def post_public_issues_check_updates(
+    request: Request,
+    issue_type: str = "ipo",
+) -> JSONResponse:
+    """Independent Public Issue update check: only scrapes approved symbols missing dates."""
+    clean_type = issue_type.strip().lower()
+    if clean_type not in {"ipo", "fpo"}:
+        return JSONResponse(
+            status_code=400,
+            content={"message": "Use issue_type='ipo' or 'fpo'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not sebon_database_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Public Issue data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    import time
+
+    now_ts = time.monotonic()
+    last_ts = _public_issues_last_checked.get(clean_type, 0.0)
+    elapsed = now_ts - last_ts
+    if last_ts > 0 and elapsed < PUBLIC_ISSUES_CHECK_COOLDOWN_SECONDS:
+        remaining = max(1, int(PUBLIC_ISSUES_CHECK_COOLDOWN_SECONDS - elapsed))
+        return JSONResponse(
+            status_code=429,
+            content={
+                "message": f"Please wait {remaining}s before checking again.",
+                "cooldown_remaining_seconds": remaining,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    try:
+        _public_issues_last_checked[clean_type] = now_ts
+        result = await asyncio.to_thread(sync_missing_public_issues, clean_type)
+        if result.get("records_saved", 0) > 0:
+            await redis_cache.delete_by_prefix("nepse:public-issues:v1:")
+            await redis_cache.delete_by_prefix(f"nepse:sebon:v1:{clean_type}:approved:")
+            await redis_cache.delete_by_prefix("nepse:calendar:v1:")
+            await _refresh_edge_cache_and_snapshot(
+                ["sebon", "public-issues", f"sebon-{clean_type}"],
+                public_origin=_public_origin_from_request(request),
+            )
+        return JSONResponse(
+            status_code=200,
+            content=result,
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception:
+        logger.exception("Unexpected error during public-issues check-updates for %s", clean_type)
+        return JSONResponse(
+            status_code=502,
+            content={"message": "Could not check public issue updates right now."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.get("/api/public-issues")
+async def get_public_issues(issue_type: str = "ipo") -> JSONResponse:
+    """Return approved companies grouped by General / Foreign / Local public issue schedule."""
+    clean_type = issue_type.strip().lower()
+    if clean_type not in {"ipo", "fpo"}:
+        return JSONResponse(
+            status_code=400,
+            content={"message": "Use issue_type='ipo' or 'fpo'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not sebon_database_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Public issue data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+    cache_key = f"nepse:public-issues:v1:{clean_type}"
+    cached = await redis_cache.get_json(cache_key)
+    if isinstance(cached, dict):
+        return JSONResponse(
+            status_code=200,
+            content=cached,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, public-issues, sebon-{clean_type}",
+            },
+        )
+    try:
+        payload = await asyncio.to_thread(load_sebon_public_issues_list, clean_type)
+        await redis_cache.set_json(cache_key, payload, ttl_seconds=PUBLIC_ISSUES_REDIS_TTL_SECONDS)
+        return JSONResponse(
+            status_code=200,
+            content=payload,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, public-issues, sebon-{clean_type}",
+            },
+        )
+    except Exception:
+        logger.exception("Failed loading public issues list for %s", clean_type)
+        return JSONResponse(
+            status_code=503,
+            content={"message": "Public issue data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.get("/api/sebon/{category}/approved/{symbol}")
+async def get_sebon_approved_company(category: str, symbol: str) -> JSONResponse:
+    """Return full details for one SEBON approved company by symbol."""
+    clean_category = category.strip().lower()
+    clean_symbol = symbol.strip().upper()
+    if get_sebon_source_config(clean_category) is None:
+        return JSONResponse(
+            status_code=404,
+            content={"message": f"Unknown SEBON category '{category}'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not clean_symbol or not clean_symbol.replace("-", "").isalnum():
+        return JSONResponse(
+            status_code=404,
+            content={"message": "Invalid company symbol."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not sebon_database_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"message": "SEBON Pipeline data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    cache_key = f"nepse:sebon:v1:{clean_category}:approved:{clean_symbol}"
+    cached = await redis_cache.get_json(cache_key)
+    if isinstance(cached, dict):
+        return JSONResponse(
+            status_code=200,
+            content=cached,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, sebon-{clean_category}, sebon-{clean_symbol}",
+            },
+        )
+
+    try:
+        payload = await asyncio.to_thread(
+            load_sebon_approved_company_detail,
+            clean_category,
+            clean_symbol,
+        )
+        if not payload:
+            return JSONResponse(
+                status_code=404,
+                content={"message": f"Approved company '{clean_symbol}' not found."},
+                headers={"Cache-Control": "no-store"},
+            )
+        await redis_cache.set_json(cache_key, payload, ttl_seconds=SEBON_REDIS_TTL_SECONDS)
+        return JSONResponse(
+            status_code=200,
+            content=payload,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, sebon-{clean_category}, sebon-{clean_symbol}",
+            },
+        )
+    except Exception:
+        logger.exception("Failed loading SEBON %s/approved/%s", clean_category, clean_symbol)
+        return JSONResponse(
+            status_code=503,
+            content={"message": "SEBON Pipeline data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.get("/api/sebon/{category}/{feed}")
+async def get_sebon_feed(category: str, feed: str) -> JSONResponse:
+    """Return saved SEBON pipeline or approved data for a category (e.g. ipo)."""
+    clean_category = category.strip().lower()
+    clean_feed = feed.strip().lower()
+    if get_sebon_source_config(clean_category) is None:
+        return JSONResponse(
+            status_code=404,
+            content={"message": f"Unknown SEBON category '{category}'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if clean_feed not in {"pipeline", "approved"}:
+        return JSONResponse(
+            status_code=404,
+            content={"message": f"Unknown SEBON feed '{feed}'. Use 'pipeline' or 'approved'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not sebon_database_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"message": "SEBON Pipeline data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    cache_key = f"nepse:sebon:v1:{clean_category}:{clean_feed}"
+    cached = await redis_cache.get_json(cache_key)
+    if isinstance(cached, dict):
+        return JSONResponse(
+            status_code=200,
+            content=cached,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, sebon-{clean_category}",
+            },
+        )
+
+    try:
+        payload = await asyncio.to_thread(
+            load_sebon_pipeline_view if clean_feed == "pipeline" else load_sebon_approved_view,
+            clean_category,
+        )
+        await redis_cache.set_json(cache_key, payload, ttl_seconds=SEBON_REDIS_TTL_SECONDS)
+        return JSONResponse(
+            status_code=200,
+            content=payload,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, sebon-{clean_category}",
+            },
+        )
+    except Exception:
+        logger.exception("Failed loading SEBON %s/%s from Neon", clean_category, clean_feed)
+        return JSONResponse(
+            status_code=503,
+            content={"message": "SEBON Pipeline data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+SEBON_CHECK_COOLDOWN_SECONDS = 60
+
+
+@app.post("/api/sebon/{category}/check-updates")
+async def post_sebon_check_updates(request: Request, category: str) -> JSONResponse:
+    """Independent SEBON update check: parses PDFs only if SEBON published a new date/file."""
+    clean_category = category.strip().lower()
+    if get_sebon_source_config(clean_category) is None:
+        return JSONResponse(
+            status_code=404,
+            content={"message": f"Unknown SEBON category '{category}'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not sebon_database_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"message": "SEBON Pipeline is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    try:
+        meta = await asyncio.to_thread(get_sebon_snapshot_meta, clean_category, "pipeline")
+        if meta and meta.get("last_checked_at"):
+            from datetime import datetime, timezone
+
+            elapsed = (datetime.now(timezone.utc) - meta["last_checked_at"]).total_seconds()
+            if elapsed < SEBON_CHECK_COOLDOWN_SECONDS:
+                remaining = max(1, int(SEBON_CHECK_COOLDOWN_SECONDS - elapsed))
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "message": f"Please wait {remaining}s before checking SEBON again.",
+                        "cooldown_remaining_seconds": remaining,
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        result = await asyncio.to_thread(sync_sebon_category, clean_category, force=False)
+        if result.get("synced_any"):
+            await redis_cache.delete_by_prefix(f"nepse:sebon:v1:{clean_category}:")
+            await redis_cache.delete_by_prefix("nepse:public-issues:v1:")
+            await _refresh_edge_cache_and_snapshot(
+                ["sebon", f"sebon-{clean_category}"],
+                public_origin=_public_origin_from_request(request),
+            )
+        return JSONResponse(
+            status_code=200,
+            content=result,
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception:
+        logger.exception("Unexpected error during SEBON %s check-updates", clean_category)
+        return JSONResponse(
+            status_code=502,
+            content={"message": "Could not check SEBON for updates right now."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.post(
+    "/api/sebon/{category}/public-issues/sync",
+    dependencies=[Depends(verify_cron_secret)],
+)
+async def post_sebon_public_issues_sync(request: Request, category: str) -> JSONResponse:
+    """Sync ShareSansar IPO/FPO opening dates into `sebon_public_issues`."""
+    clean_category = category.strip().lower()
+    if get_sebon_source_config(clean_category) is None:
+        return JSONResponse(
+            status_code=404,
+            content={"message": f"Unknown SEBON category '{category}'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        result = await asyncio.to_thread(sync_public_issues, clean_category)
+        if result.get("records_saved", 0) > 0:
+            await redis_cache.delete_by_prefix("nepse:public-issues:v1:")
+            await redis_cache.delete_by_prefix(f"nepse:sebon:v1:{clean_category}:approved:")
+            await redis_cache.delete_by_prefix("nepse:calendar:v1:")
+            await _refresh_edge_cache_and_snapshot(
+                ["sebon", f"sebon-{clean_category}"],
+                public_origin=_public_origin_from_request(request),
+            )
+        return JSONResponse(status_code=200, content=result, headers={"Cache-Control": "no-store"})
+    except RuntimeError as exc:
+        return JSONResponse(status_code=503, content={"message": str(exc)}, headers={"Cache-Control": "no-store"})
+    except Exception:
+        logger.exception("Failed syncing ShareSansar public issues for %s", clean_category)
+        return JSONResponse(
+            status_code=502,
+            content={"message": "Could not sync public issues right now."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.api_route(
+    "/api/sebon/cron",
+    methods=["GET", "POST"],
+    dependencies=[Depends(verify_cron_secret)],
+)
+async def run_sebon_cron(
+    request: Request,
+    category: str = "ipo",
+    force: bool = False,
+) -> JSONResponse:
+    """Scheduled check: fetch & extract SEBON PDFs only if published date or file changed."""
+    clean_category = category.strip().lower()
+    if get_sebon_source_config(clean_category) is None:
+        return JSONResponse(
+            status_code=404,
+            content={"status": "failed", "message": f"Unknown SEBON category '{category}'."},
+        )
+    try:
+        result = await asyncio.to_thread(
+            sync_sebon_category,
+            clean_category,
+            force=force,
+        )
+        if result.get("synced_any"):
+            await redis_cache.delete_by_prefix(f"nepse:sebon:v1:{clean_category}:")
+            await redis_cache.delete_by_prefix("nepse:public-issues:v1:")
+            await _refresh_edge_cache_and_snapshot(
+                ["sebon", f"sebon-{clean_category}"],
+                public_origin=_public_origin_from_request(request),
+            )
+        return JSONResponse(status_code=200, content=result)
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "failed", "message": str(exc)},
+        )
+    except Exception:
+        logger.exception("Unexpected error during SEBON %s sync", clean_category)
+        return JSONResponse(
+            status_code=502,
+            content={"status": "failed", "message": "SEBON sync failed."},
+        )
+
+
 FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
 FRONTEND_INDEX = FRONTEND_DIST_DIR / "index.html"
 
@@ -615,6 +1027,12 @@ FRONTEND_INDEX = FRONTEND_DIST_DIR / "index.html"
 @app.get("/home", include_in_schema=False)
 @app.get("/announcements", include_in_schema=False)
 @app.get("/calendar", include_in_schema=False)
+@app.get("/sebon", include_in_schema=False)
+@app.get("/sebon/{subpath:path}", include_in_schema=False)
+@app.get("/approved/{symbol}", include_in_schema=False)
+@app.get("/public-issues", include_in_schema=False)
+@app.get("/public-issues/{symbol}", include_in_schema=False)
+@app.get("/public-issue", include_in_schema=False)
 @app.get("/dividends", include_in_schema=False)
 @app.get("/latest-dividends", include_in_schema=False)
 @app.get("/company/{symbol}", include_in_schema=False)

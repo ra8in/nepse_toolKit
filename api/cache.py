@@ -164,3 +164,67 @@ class UpstashSnapshotCache:
             [["SET", self.cooldown_key, cooldown_until, "EX", int(ttl_seconds)]]
         )
         return results is not None
+
+    async def get_json(self, key: str) -> dict[str, Any] | list[Any] | None:
+        """Read any cached JSON object/list from Upstash Redis."""
+        if not key or not self.is_configured():
+            return None
+        results = await self._pipeline([["GET", key]])
+        if not results or results[0] is None:
+            return None
+        raw = results[0]
+        if isinstance(raw, (dict, list)):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, (dict, list)) else None
+            except ValueError:
+                logger.warning("Ignoring malformed JSON in Upstash Redis key %s", key)
+                return None
+        return None
+
+    async def set_json(
+        self,
+        key: str,
+        payload: dict[str, Any] | list[Any],
+        *,
+        ttl_seconds: int = 3600,
+    ) -> bool:
+        """Store any JSON object/list in Upstash Redis with a TTL."""
+        if not key or not self.is_configured():
+            return False
+        serialized = json.dumps(payload, separators=(",", ":"))
+        results = await self._pipeline(
+            [["SET", key, serialized, "EX", max(60, int(ttl_seconds))]]
+        )
+        return results is not None
+
+    async def delete_keys(self, *keys: str) -> bool:
+        """Delete one or more keys from Upstash Redis."""
+        clean = [k for k in keys if k]
+        if not clean or not self.is_configured():
+            return False
+        results = await self._pipeline([["DEL", *clean]])
+        return results is not None
+
+    async def delete_by_prefix(self, prefix: str) -> int:
+        """Best-effort delete all keys matching `prefix*` using SCAN."""
+        if not prefix or not self.is_configured():
+            return 0
+        cursor = "0"
+        deleted = 0
+        for _ in range(10):
+            results = await self._pipeline(
+                [["SCAN", cursor, "MATCH", f"{prefix}*", "COUNT", "200"]]
+            )
+            if not results or not isinstance(results[0], list) or len(results[0]) != 2:
+                break
+            cursor = str(results[0][0])
+            keys = results[0][1]
+            if isinstance(keys, list) and keys:
+                await self._pipeline([["DEL", *keys]])
+                deleted += len(keys)
+            if cursor == "0":
+                break
+        return deleted

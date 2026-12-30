@@ -246,3 +246,123 @@ CREATE INDEX IF NOT EXISTS index_history_date_idx
 
 CREATE INDEX IF NOT EXISTS index_history_index_date_idx
     ON index_history (index_id, business_date DESC);
+
+-- SEBON Pipeline (IPO now, FPO/Right/etc. later via issue_category).
+
+CREATE TABLE IF NOT EXISTS sebon_snapshots (
+    issue_category VARCHAR(24) NOT NULL,
+    feed_type VARCHAR(24) NOT NULL,
+    source_pdf_url TEXT,
+    source_title TEXT,
+    source_published_date VARCHAR(32),
+    as_on VARCHAR(32),
+    fiscal_year VARCHAR(24),
+    stages_json JSONB,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    last_checked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    fetched_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (issue_category, feed_type)
+);
+
+CREATE TABLE IF NOT EXISTS sebon_pipeline_items (
+    id BIGSERIAL PRIMARY KEY,
+    issue_category VARCHAR(24) NOT NULL,
+    company_key TEXT NOT NULL,
+    symbol VARCHAR(20),
+    company_name TEXT NOT NULL,
+    sector TEXT,
+    issue_type TEXT,
+    stage_number INTEGER,
+    stage_name TEXT,
+    share_quantity NUMERIC(20,2),
+    issue_amount NUMERIC(22,2),
+    price NUMERIC(12,2),
+    issue_manager TEXT,
+    application_date VARCHAR(32),
+    comment_date VARCHAR(32),
+    reply_date VARCHAR(32),
+    remarks TEXT,
+    circular_notes TEXT,
+    net_worth_per_share NUMERIC(14,2),
+    cod VARCHAR(32),
+    source_feed VARCHAR(24),
+    raw_order INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (issue_category, company_key)
+);
+
+CREATE INDEX IF NOT EXISTS sebon_pipeline_items_cat_idx
+    ON sebon_pipeline_items (issue_category, stage_number, raw_order);
+
+CREATE TABLE IF NOT EXISTS sebon_approved_items (
+    id BIGSERIAL PRIMARY KEY,
+    issue_category VARCHAR(24) NOT NULL,
+    company_key TEXT NOT NULL,
+    symbol VARCHAR(20),
+    company_name TEXT NOT NULL,
+    sector TEXT,
+    from_label TEXT,
+    to_label TEXT,
+    shares_registered NUMERIC(20,2),
+    rate NUMERIC(12,2),
+    amount_registered NUMERIC(22,2),
+    public_issue_size NUMERIC(20,2),
+    public_issue_amount NUMERIC(22,2),
+    public_issue_percent NUMERIC(8,4),
+    promoter_shares NUMERIC(20,2),
+    promoter_percent NUMERIC(8,4),
+    issue_manager TEXT,
+    approval_date VARCHAR(32),
+    raw_order INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (issue_category, company_key)
+);
+
+CREATE INDEX IF NOT EXISTS sebon_approved_items_cat_idx
+    ON sebon_approved_items (issue_category, raw_order);
+
+CREATE TABLE IF NOT EXISTS sebon_changes (
+    id BIGSERIAL PRIMARY KEY,
+    issue_category VARCHAR(24) NOT NULL,
+    feed_type VARCHAR(24) NOT NULL,
+    change_type VARCHAR(24) NOT NULL
+        CHECK (change_type IN ('added', 'removed', 'updated', 'stage_moved')),
+    company_key TEXT,
+    symbol VARCHAR(20),
+    company_name TEXT NOT NULL,
+    old_stage_number INTEGER,
+    new_stage_number INTEGER,
+    old_stage_name TEXT,
+    new_stage_name TEXT,
+    diff_json JSONB,
+    detected_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS sebon_changes_cat_idx
+    ON sebon_changes (issue_category, feed_type, detected_at DESC);
+
+CREATE TABLE IF NOT EXISTS sebon_public_issues (
+    id BIGSERIAL PRIMARY KEY,
+    symbol VARCHAR(20) NOT NULL,
+    company_name TEXT NOT NULL,
+    issue_type VARCHAR(16) NOT NULL
+        CHECK (issue_type IN ('ipo', 'fpo', 'right', 'debenture', 'other')),
+    issue_category VARCHAR(24) NOT NULL
+        CHECK (issue_category IN (
+            'general', 'foreign', 'local', 'promoters', 'shareholders',
+            'institutional', 'policyholders', 'depositors', 'members', 'employees', 'other'
+        )),
+    opening_date VARCHAR(16),
+    closing_date VARCHAR(16),
+    units NUMERIC(20,2),
+    location TEXT,
+    announcement_time VARCHAR(40),
+    source_url TEXT NOT NULL,
+    message TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (symbol, issue_type, issue_category)
+);
+
+CREATE INDEX IF NOT EXISTS sebon_public_issues_symbol_idx
+    ON sebon_public_issues (symbol, issue_type, issue_category, opening_date DESC);

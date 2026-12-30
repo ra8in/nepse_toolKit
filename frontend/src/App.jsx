@@ -3,6 +3,9 @@ import { Route, Routes, useLocation, useNavigate } from "react-router";
 import AppShell from "./AppShell.jsx";
 import { CalendarPage } from "./pages/CalendarPage.jsx";
 import { CompanyPage } from "./pages/CompanyPage.jsx";
+import { PublicIssuesPage } from "./pages/PublicIssuesPage.jsx";
+import { SebonApprovedDetailPage } from "./pages/SebonApprovedDetailPage.jsx";
+import { SebonPage } from "./pages/SebonPage.jsx";
 import { createToolkitController } from "./controller.js";
 import { getRouteView } from "./routes.js";
 import "./styles.css";
@@ -32,6 +35,23 @@ function FrontendApp() {
   let dynamicPage = null;
   if (route.page === "company") dynamicPage = <CompanyPage symbol={route.symbol} />;
   if (route.page === "calendar") dynamicPage = <CalendarPage />;
+  if (route.page === "public-issues") dynamicPage = <PublicIssuesPage />;
+  if (route.page === "sebon") {
+    dynamicPage = (
+      <SebonPage
+        category={route.sebonCategory || "ipo"}
+        feed={route.sebonFeed || "pipeline"}
+      />
+    );
+  }
+  if (route.page === "sebon-approved-detail") {
+    dynamicPage = (
+      <SebonApprovedDetailPage
+        category={route.sebonCategory || "ipo"}
+        symbol={route.symbol}
+      />
+    );
+  }
 
   return (
     <AppShell page={route.page} tab={route.tab}>

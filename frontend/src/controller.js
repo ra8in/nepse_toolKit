@@ -100,11 +100,13 @@ export function createToolkitController({ navigate }) {
     if (pageKey === "home") return "/";
     if (pageKey === "announcements") return "/announcements";
     if (pageKey === "calendar") return "/calendar";
+    if (pageKey === "public-issues") return "/public-issues";
+    if (pageKey === "sebon") return "/sebon/ipo/pipeline";
     return TAB_PATHS[state.tab] || "/calculator";
   }
 
   function switchPage(pageKey, { updateUrl = true, replace = false } = {}) {
-    const routedPages = ["company", "calendar"];
+    const routedPages = ["company", "calendar", "public-issues", "sebon", "sebon-approved-detail"];
     if (!PAGE_KEYS.includes(pageKey) && !routedPages.includes(pageKey)) return;
     closeRowActionMenu();
     state.page = pageKey;
@@ -213,7 +215,13 @@ export function createToolkitController({ navigate }) {
       switchPage("announcements", { updateUrl, replace });
       return;
     }
-    if (page === "company" || page === "calendar") {
+    if (
+      page === "company" ||
+      page === "calendar" ||
+      page === "public-issues" ||
+      page === "sebon" ||
+      page === "sebon-approved-detail"
+    ) {
       switchPage(page, { updateUrl, replace });
       return;
     }

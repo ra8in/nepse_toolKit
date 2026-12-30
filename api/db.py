@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 API_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = API_DIR / "schema.sql"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 6
 logger = logging.getLogger("nepse.db")
 STATUS_LABELS = {
     "proposed": "Proposed",
