@@ -37,16 +37,23 @@ function formatPrice(val) {
   return `Rs. ${Number.isInteger(num) ? num : num.toFixed(2)}`;
 }
 
-function renderDateValue(bsVal, adVal) {
+function renderDateValue(bsVal, adVal, kind = "") {
   if (!bsVal) {
     return <span className="pi-not-announced">Not announced</span>;
   }
   return (
     <span className="pi-date-stack">
-      <span className="pi-date-bs">{bsVal}</span>
+      <span className={`pi-date-bs${kind ? ` is-${kind}` : ""}`}>{bsVal}</span>
       {adVal ? <span className="pi-date-ad">{adVal} AD</span> : null}
     </span>
   );
+}
+
+function renderUnitsValue(val) {
+  if (val === null || val === undefined || val === "" || Number.isNaN(Number(val))) {
+    return <span className="pi-not-announced">Not announced</span>;
+  }
+  return formatNumber(val);
 }
 
 function renderStatusBadge(status) {
@@ -280,11 +287,11 @@ export function PublicIssuesPage() {
                         </div>
                       </td>
                       <td>{item.sector || "Others"}</td>
-                      <td className="mono">{renderDateValue(item.opening_date, item.opening_date_ad)}</td>
-                      <td className="mono">{renderDateValue(item.closing_date, item.closing_date_ad)}</td>
+                      <td className="mono">{renderDateValue(item.opening_date, item.opening_date_ad, "open")}</td>
+                      <td className="mono">{renderDateValue(item.closing_date, item.closing_date_ad, "close")}</td>
                       <td>{renderStatusBadge(item.status)}</td>
-                      <td className="num mono">{formatNumber(item.units)}</td>
-                      <td className="num mono">{formatPrice(item.rate)}</td>
+                      <td className="num mono">{renderUnitsValue(item.units)}</td>
+                      <td className="num mono pi-rate-val">{formatPrice(item.rate)}</td>
                       <td>{item.issue_manager || "—"}</td>
                     </tr>
                   ))}
@@ -292,59 +299,51 @@ export function PublicIssuesPage() {
               </table>
             </div>
 
-            <div className="sebon-mobile-list">
+            <div className="dividends-cards pi-mobile-cards">
               {rows.map((item) => (
                 <article
                   key={`${item.company_key}-${activeTab}-card`}
-                  className={`sebon-card ${item.symbol ? "clickable" : ""}`}
+                  className={`div-card${item.symbol ? " pi-card-clickable" : ""}`}
                   onClick={() => openDetail(item)}
                 >
-                  <div className="sebon-card-head">
-                    <h3 className="sebon-card-name">
-                      {cleanCompanyName(item.company_name)}
-                    </h3>
+                  <div className="div-card-head">
+                    <div className="sym-cell">
+                      <span className="pi-card-company">
+                        {cleanCompanyName(item.company_name)}
+                      </span>
+                      <span className="sym-name">
+                        {item.sector || "Others"}
+                        {activeTab === "local" && item.location
+                          ? ` · ${formatDistrictOnly(item.location)}`
+                          : ""}
+                      </span>
+                    </div>
                     {renderStatusBadge(item.status)}
                   </div>
 
-                  <div className="sebon-card-meta">
-                    <span>{item.sector || "Others"}</span>
-                    <span className="sebon-dot">•</span>
-                    <span className="mono">{formatPrice(item.rate)}</span>
-                    {item.issue_manager && (
-                      <>
-                        <span className="sebon-dot">•</span>
-                        <span>{item.issue_manager}</span>
-                      </>
-                    )}
-                  </div>
-
-                  <div className="sebon-card-metrics two-col">
+                  <div className="div-card-stats">
                     <div>
-                      <span className="sebon-metric-label">Opening Date</span>
-                      <span className="sebon-metric-val mono">
-                        {renderDateValue(item.opening_date, item.opening_date_ad)}
+                      <span className="div-stat-label">Open</span>
+                      <span className="div-stat-val">
+                        {renderDateValue(item.opening_date, item.opening_date_ad, "open")}
                       </span>
                     </div>
                     <div>
-                      <span className="sebon-metric-label">Closing Date</span>
-                      <span className="sebon-metric-val mono">
-                        {renderDateValue(item.closing_date, item.closing_date_ad)}
+                      <span className="div-stat-label">Close</span>
+                      <span className="div-stat-val">
+                        {renderDateValue(item.closing_date, item.closing_date_ad, "close")}
                       </span>
+                    </div>
+                    <div>
+                      <span className="div-stat-label">Rate</span>
+                      <span className="div-stat-val pi-rate-val">{formatPrice(item.rate)}</span>
                     </div>
                   </div>
 
-                  {(item.units || (activeTab === "local" && item.location)) && (
-                    <div className="sebon-card-foot">
-                      {item.units ? (
-                        <span className="mono">Units: {formatNumber(item.units)}</span>
-                      ) : (
-                        <span />
-                      )}
-                      {activeTab === "local" && item.location ? (
-                        <span>{formatDistrictOnly(item.location)}</span>
-                      ) : null}
-                    </div>
-                  )}
+                  <div className="div-card-foot">
+                    <span>Units: {renderUnitsValue(item.units)}</span>
+                    {item.issue_manager ? <span>{item.issue_manager}</span> : null}
+                  </div>
                 </article>
               ))}
             </div>

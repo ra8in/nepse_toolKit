@@ -6,6 +6,7 @@ import { CompanyPage } from "./pages/CompanyPage.jsx";
 import { PublicIssuesPage } from "./pages/PublicIssuesPage.jsx";
 import { SebonApprovedDetailPage } from "./pages/SebonApprovedDetailPage.jsx";
 import { SebonPage } from "./pages/SebonPage.jsx";
+import { SebonPipelineDetailPage } from "./pages/SebonPipelineDetailPage.jsx";
 import { createToolkitController } from "./controller.js";
 import { getRouteView } from "./routes.js";
 import "./styles.css";
@@ -47,6 +48,14 @@ function FrontendApp() {
   if (route.page === "sebon-approved-detail") {
     dynamicPage = (
       <SebonApprovedDetailPage
+        category={route.sebonCategory || "ipo"}
+        symbol={route.symbol}
+      />
+    );
+  }
+  if (route.page === "sebon-pipeline-detail") {
+    dynamicPage = (
+      <SebonPipelineDetailPage
         category={route.sebonCategory || "ipo"}
         symbol={route.symbol}
       />

@@ -66,7 +66,43 @@ _AD_MONTH_SHORT = (
 
 _holiday_cache_lock = threading.Lock()
 _holiday_cache: dict[int, tuple[float, dict[str, list[str]]]] = {}
+_year_bounds_cache: tuple[float, tuple[int, int]] | None = None
 _db_retry_after = 0.0
+
+
+def _get_available_max_years() -> tuple[int, int]:
+    """Return (max_bs_year, max_ad_year) from saved NEPSE holidays (cached)."""
+    global _year_bounds_cache
+    today_y_bs, _m_bs, _d_bs, today_ad_iso = get_nepal_today_bs()
+    today_y_ad = int(today_ad_iso.split("-")[0])
+    default_bs = max(MIN_BS_YEAR, today_y_bs)
+    default_ad = max(MIN_AD_YEAR, today_y_ad)
+
+    now_mono = time.monotonic()
+    with _holiday_cache_lock:
+        if _year_bounds_cache and (now_mono - _year_bounds_cache[0]) < HOLIDAY_CACHE_TTL_SECONDS:
+            return _year_bounds_cache[1]
+        can_db = database_configured() and now_mono >= _db_retry_after
+
+    max_bs, max_ad = default_bs, default_ad
+    if can_db:
+        try:
+            from api.db import _connect
+
+            with _connect() as conn:
+                row = conn.execute("SELECT MAX(holiday_date) AS max_d FROM nepse_holidays").fetchone()
+            max_d = row.get("max_d") if row else None
+            if max_d is not None:
+                max_ad = max(default_ad, max_d.year)
+                bs_y, _bs_m, _bs_d = ad_to_bs(max_d.year, max_d.month, max_d.day)
+                max_bs = max(default_bs, bs_y)
+        except Exception as exc:
+            logger.warning("Failed reading max holiday date for calendar bounds: %s", exc)
+            return default_bs, default_ad
+
+    with _holiday_cache_lock:
+        _year_bounds_cache = (now_mono, (max_bs, max_ad))
+    return max_bs, max_ad
 
 
 def get_nepal_today_bs() -> tuple[int, int, int, str]:
@@ -201,9 +237,10 @@ def fetch_nepse_holidays_for_ad_year(ad_year: int) -> tuple[dict[str, list[str]]
 
 def clear_holiday_cache() -> None:
     """Clear the in-memory NEPSE holiday and index history caches (used in tests)."""
-    global _db_retry_after
+    global _db_retry_after, _year_bounds_cache
     with _holiday_cache_lock:
         _holiday_cache.clear()
+        _year_bounds_cache = None
         _db_retry_after = 0.0
     with _index_cache_lock:
         _index_cache.clear()
@@ -530,11 +567,13 @@ def build_calendar_month(
     raw_year = year if year is not None else year_bs
     raw_month = month if month is not None else month_bs
 
+    max_bs_year, max_ad_year = _get_available_max_years()
+
     if cal_mode == "bs":
         target_year = today_y_bs if raw_year is None else raw_year
         target_month = today_m_bs if raw_month is None else raw_month
-        if not (MIN_BS_YEAR <= target_year <= MAX_BS_YEAR):
-            raise ValueError(f"BS year must be between {MIN_BS_YEAR} and {MAX_BS_YEAR}.")
+        if not (MIN_BS_YEAR <= target_year <= max_bs_year):
+            raise ValueError(f"BS year must be between {MIN_BS_YEAR} and {max_bs_year}.")
         if not (1 <= target_month <= 12):
             raise ValueError("BS month must be between 1 and 12.")
         days_in_month, start_weekday, day_coords = _get_bs_month_coords(
@@ -545,8 +584,8 @@ def build_calendar_month(
     else:
         target_year = today_y_ad if raw_year is None else raw_year
         target_month = today_m_ad if raw_month is None else raw_month
-        if not (MIN_AD_YEAR <= target_year <= MAX_AD_YEAR):
-            raise ValueError(f"AD year must be between {MIN_AD_YEAR} and {MAX_AD_YEAR}.")
+        if not (MIN_AD_YEAR <= target_year <= max_ad_year):
+            raise ValueError(f"AD year must be between {MIN_AD_YEAR} and {max_ad_year}.")
         if not (1 <= target_month <= 12):
             raise ValueError("AD month must be between 1 and 12.")
         days_in_month, start_weekday, day_coords = _get_ad_month_coords(
@@ -581,7 +620,7 @@ def build_calendar_month(
     )
 
     min_year = MIN_BS_YEAR if cal_mode == "bs" else MIN_AD_YEAR
-    max_year = MAX_BS_YEAR if cal_mode == "bs" else MAX_AD_YEAR
+    max_year = max_bs_year if cal_mode == "bs" else max_ad_year
 
     prev_payload: dict[str, int] | None
     if target_year <= min_year and target_month == 1:
@@ -743,6 +782,12 @@ def build_calendar_month(
         "start_weekday": start_weekday,
         "prev_month": prev_payload,
         "next_month": next_payload,
+        "year_bounds": {
+            "min_bs": MIN_BS_YEAR,
+            "max_bs": max_bs_year,
+            "min_ad": MIN_AD_YEAR,
+            "max_ad": max_ad_year,
+        },
         "today": {
             "year_bs": today_y_bs,
             "year_bs_np": to_devanagari(str(today_y_bs)),

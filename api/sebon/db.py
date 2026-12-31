@@ -18,6 +18,7 @@ __all__ = [
     "save_pipeline_snapshot",
     "save_approved_snapshot",
     "load_pipeline_view",
+    "load_pipeline_company_detail",
     "load_approved_view",
     "load_approved_company_detail",
     "save_public_issues",
@@ -557,6 +558,83 @@ def load_approved_view(issue_category: str) -> dict[str, Any]:
             meta["fetched_at"].isoformat() if meta and meta.get("fetched_at") else None
         ),
         "items": items,
+        "recent_changes": [_serialize_change(r) for r in change_rows],
+    }
+
+
+def load_pipeline_company_detail(issue_category: str, symbol: str) -> dict[str, Any] | None:
+    """Load full details for a single SEBON pipeline company by symbol."""
+    clean_symbol = (symbol or "").strip().upper()
+    if not clean_symbol:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            """
+            SELECT company_key, symbol, company_name, sector, issue_type,
+                   stage_number, stage_name, share_quantity, issue_amount,
+                   price, issue_manager, application_date, comment_date,
+                   reply_date, remarks, circular_notes, net_worth_per_share,
+                   cod, source_feed, updated_at
+            FROM sebon_pipeline_items
+            WHERE issue_category = %s AND UPPER(symbol) = %s
+            LIMIT 1
+            """,
+            (issue_category, clean_symbol),
+        ).fetchone()
+        if not row:
+            return None
+
+        meta = conn.execute(
+            """
+            SELECT as_on, fiscal_year, stages_json, fetched_at
+            FROM sebon_snapshots
+            WHERE issue_category = %s AND feed_type IN ('stage', 'pipeline')
+            ORDER BY CASE feed_type WHEN 'stage' THEN 0 ELSE 1 END
+            LIMIT 1
+            """,
+            (issue_category,),
+        ).fetchone()
+
+        change_rows = conn.execute(
+            """
+            SELECT change_type, symbol, company_name, old_stage_number,
+                   new_stage_number, old_stage_name, new_stage_name,
+                   diff_json, detected_at
+            FROM sebon_changes
+            WHERE issue_category = %s AND feed_type = 'pipeline'
+              AND UPPER(symbol) = %s
+            ORDER BY detected_at DESC, id DESC
+            LIMIT 20
+            """,
+            (issue_category, clean_symbol),
+        ).fetchall()
+
+    return {
+        "category": issue_category,
+        "company_key": row["company_key"],
+        "symbol": row.get("symbol") or "",
+        "company_name": row["company_name"],
+        "sector": row.get("sector") or "Others",
+        "issue_type": row.get("issue_type") or "",
+        "stage_number": row.get("stage_number"),
+        "stage_name": row.get("stage_name") or "",
+        "share_quantity": _float_or_none(row.get("share_quantity")),
+        "issue_amount": _float_or_none(row.get("issue_amount")),
+        "price": _float_or_none(row.get("price")),
+        "issue_manager": row.get("issue_manager") or "",
+        "application_date": row.get("application_date") or "",
+        "comment_date": row.get("comment_date") or "",
+        "reply_date": row.get("reply_date") or "",
+        "remarks": row.get("remarks") or "",
+        "circular_notes": row.get("circular_notes") or "",
+        "net_worth_per_share": _float_or_none(row.get("net_worth_per_share")),
+        "cod": row.get("cod") or "",
+        "as_on": (meta.get("as_on") if meta else "") or "",
+        "fiscal_year": (meta.get("fiscal_year") if meta else "") or "",
+        "last_updated": (
+            meta["fetched_at"].isoformat() if meta and meta.get("fetched_at") else None
+        ),
+        "stages": (meta.get("stages_json") if meta and meta.get("stages_json") else []),
         "recent_changes": [_serialize_change(r) for r in change_rows],
     }
 

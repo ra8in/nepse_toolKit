@@ -620,97 +620,41 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                   </thead>
                   <tbody>
                     {pagedItems.map((item) => {
-                      const isOpen = expandedKey === item.company_key;
-                      const hasExtra = Boolean(
-                        item.comment_date ||
-                          item.reply_date ||
-                          item.net_worth_per_share ||
-                          item.cod ||
-                          item.remarks ||
-                          item.circular_notes
-                      );
+                      const canOpen = Boolean(item.symbol);
+                      const openPipelineDetail = () => {
+                        if (canOpen) {
+                          navigate(
+                            `/sebon/${activeCategory}/pipeline/${encodeURIComponent(item.symbol)}`
+                          );
+                        }
+                      };
                       return (
-                        <Fragment key={item.company_key}>
-                          <tr
-                            className={`sebon-row ${hasExtra ? "clickable" : ""} ${isOpen ? "expanded" : ""}`}
-                            onClick={() =>
-                              hasExtra && setExpandedKey(isOpen ? null : item.company_key)
-                            }
-                          >
-                            <td>
-                              <div className="sebon-company-cell">
-                                <span className="sebon-company-name">
-                                  {cleanCompanyName(item.company_name)}
-                                </span>
-                              </div>
-                            </td>
-                            <td>{item.sector || "Others"}</td>
-                            <td>
-                              {item.stage_number ? (
-                                <span className={`sebon-stage-badge ${getStageTone(item.stage_number)}`}>
-                                  S{item.stage_number}
-                                </span>
-                              ) : (
-                                "—"
-                              )}
-                            </td>
-                            <td className="num mono">{formatNumber(item.share_quantity)}</td>
-                            <td className="num mono">{formatPrice(item.price)}</td>
-                            <td>{item.issue_manager || "—"}</td>
-                          </tr>
-                          {isOpen && (
-                            <tr key={`${item.company_key}-detail`} className="sebon-detail-row">
-                              <td colSpan={6}>
-                                <div className="sebon-detail-grid">
-                                  <div>
-                                    <span className="sebon-detail-label">Stage</span>
-                                    <span>
-                                      {item.stage_number
-                                        ? `Stage ${item.stage_number}: ${item.stage_name}`
-                                        : "—"}
-                                    </span>
-                                  </div>
-                                  <div>
-                                    <span className="sebon-detail-label">Issue Type</span>
-                                    <span>{item.issue_type || "—"}</span>
-                                  </div>
-                                  <div>
-                                    <span className="sebon-detail-label">Comment Date</span>
-                                    <span className="mono">{item.comment_date || "—"}</span>
-                                  </div>
-                                  <div>
-                                    <span className="sebon-detail-label">Reply Date</span>
-                                    <span className="mono">{item.reply_date || "—"}</span>
-                                  </div>
-                                  <div>
-                                    <span className="sebon-detail-label">Net Worth / Share</span>
-                                    <span className="mono">
-                                      {item.net_worth_per_share
-                                        ? `Rs. ${item.net_worth_per_share}`
-                                        : "—"}
-                                    </span>
-                                  </div>
-                                  <div>
-                                    <span className="sebon-detail-label">COD</span>
-                                    <span className="mono">{item.cod || "—"}</span>
-                                  </div>
-                                  {item.remarks && (
-                                    <div className="sebon-detail-wide">
-                                      <span className="sebon-detail-label">Remarks</span>
-                                      <span>{item.remarks}</span>
-                                    </div>
-                                  )}
-                                  {item.circular_notes && (
-                                    <div className="sebon-detail-wide">
-                                      <span className="sebon-detail-label">Notes</span>
-                                      <span>{item.circular_notes}</span>
-                                    </div>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          )}
-                        </Fragment>
+                        <tr
+                          key={item.company_key}
+                          className={`sebon-row ${canOpen ? "clickable" : ""}`}
+                          onClick={openPipelineDetail}
+                        >
+                          <td>
+                            <div className="sebon-company-cell">
+                              <span className="sebon-company-name">
+                                {cleanCompanyName(item.company_name)}
+                              </span>
+                            </div>
+                          </td>
+                          <td>{item.sector || "Others"}</td>
+                          <td>
+                            {item.stage_number ? (
+                              <span className={`sebon-stage-badge ${getStageTone(item.stage_number)}`}>
+                                S{item.stage_number}
+                              </span>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td className="num mono">{formatNumber(item.share_quantity)}</td>
+                          <td className="num mono">{formatPrice(item.price)}</td>
+                          <td>{item.issue_manager || "—"}</td>
+                        </tr>
                       );
                     })}
                   </tbody>
@@ -781,14 +725,19 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                   );
 
                 const canOpenApproved = activeFeed === "approved" && Boolean(item.symbol);
+                const canOpenPipeline = activeFeed === "pipeline" && Boolean(item.symbol);
 
                 return (
                   <article
                     key={`${item.company_key}-card`}
-                    className={`sebon-card ${hasExtra || canOpenApproved ? "clickable" : ""} ${isOpen ? "expanded" : ""}`}
+                    className={`sebon-card ${hasExtra || canOpenApproved || canOpenPipeline ? "clickable" : ""} ${isOpen ? "expanded" : ""}`}
                     onClick={() => {
                       if (canOpenApproved) {
                         navigate(`/public-issues/${encodeURIComponent(item.symbol)}`);
+                      } else if (canOpenPipeline) {
+                        navigate(
+                          `/sebon/${activeCategory}/pipeline/${encodeURIComponent(item.symbol)}`
+                        );
                       } else if (hasExtra) {
                         setExpandedKey(isOpen ? null : item.company_key);
                       }

@@ -40,6 +40,15 @@ export function getRouteView(rawPath) {
       symbol: shortApprovedMatch[1].toUpperCase(),
     };
   }
+  const sebonPipelineMatch = cleaned.match(/^sebon\/([a-z0-9-]+)\/pipeline\/([a-z0-9-]+)$/);
+  if (sebonPipelineMatch) {
+    return {
+      page: "sebon-pipeline-detail",
+      tab: "buysell",
+      sebonCategory: sebonPipelineMatch[1],
+      symbol: sebonPipelineMatch[2].toUpperCase(),
+    };
+  }
   const sebonApprovedMatch = cleaned.match(/^sebon\/([a-z0-9-]+)\/approved\/([a-z0-9-]+)$/);
   if (sebonApprovedMatch) {
     return {

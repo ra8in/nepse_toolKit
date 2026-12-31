@@ -286,9 +286,19 @@ export function CalendarPage() {
 
   const monthOptions = isAdMode ? AD_MONTHS : BS_MONTHS;
   const yearOptions = useMemo(() => {
+    const bounds = data?.year_bounds;
+    if (bounds) {
+      const minY = isAdMode ? bounds.min_ad : bounds.min_bs;
+      const maxY = isAdMode ? bounds.max_ad : bounds.max_bs;
+      const dynamic = Array.from(
+        { length: Math.max(1, maxY - minY + 1) },
+        (_, idx) => minY + idx
+      );
+      return withCurrentYearOption(dynamic, data?.year);
+    }
     const base = isAdMode ? AD_YEAR_OPTIONS : BS_YEAR_OPTIONS;
     return withCurrentYearOption(base, data?.year);
-  }, [isAdMode, data?.year]);
+  }, [isAdMode, data?.year, data?.year_bounds]);
 
   function goToMonth(year, month) {
     setQuery((prev) => ({ mode: prev.mode, year, month }));
@@ -309,19 +319,24 @@ export function CalendarPage() {
       data?.days?.[Math.floor((data.days?.length || 0) / 2)] ||
       data?.days?.[0];
     if (anchor) {
+      const bounds = data?.year_bounds;
       if (nextMode === "ad") {
-        const nextYear = Math.max(MIN_AD_YEAR, anchor.year_ad);
+        const minAd = bounds?.min_ad ?? MIN_AD_YEAR;
+        const maxAd = bounds?.max_ad ?? anchor.year_ad;
+        const nextYear = Math.min(maxAd, Math.max(minAd, anchor.year_ad));
         setQuery({
           mode: nextMode,
           year: nextYear,
-          month: nextYear > anchor.year_ad ? 1 : anchor.month_ad,
+          month: nextYear > anchor.year_ad ? 1 : nextYear < anchor.year_ad ? 12 : anchor.month_ad,
         });
       } else {
-        const nextYear = Math.max(MIN_BS_YEAR, anchor.year_bs);
+        const minBs = bounds?.min_bs ?? MIN_BS_YEAR;
+        const maxBs = bounds?.max_bs ?? anchor.year_bs;
+        const nextYear = Math.min(maxBs, Math.max(minBs, anchor.year_bs));
         setQuery({
           mode: nextMode,
           year: nextYear,
-          month: nextYear > anchor.year_bs ? 1 : anchor.month_bs,
+          month: nextYear > anchor.year_bs ? 1 : nextYear < anchor.year_bs ? 12 : anchor.month_bs,
         });
       }
     } else {

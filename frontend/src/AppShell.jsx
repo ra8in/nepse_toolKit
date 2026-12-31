@@ -202,7 +202,8 @@ function SiteHeader({ route }) {
         {NAV_ITEMS.map((item) => {
           const active =
             route.page === item.page ||
-            (item.page === "public-issues" && route.page === "sebon-approved-detail");
+            (item.page === "public-issues" && route.page === "sebon-approved-detail") ||
+            (item.page === "sebon" && route.page === "sebon-pipeline-detail");
           return (
             <a
               key={item.id}

@@ -106,7 +106,14 @@ export function createToolkitController({ navigate }) {
   }
 
   function switchPage(pageKey, { updateUrl = true, replace = false } = {}) {
-    const routedPages = ["company", "calendar", "public-issues", "sebon", "sebon-approved-detail"];
+    const routedPages = [
+      "company",
+      "calendar",
+      "public-issues",
+      "sebon",
+      "sebon-approved-detail",
+      "sebon-pipeline-detail",
+    ];
     if (!PAGE_KEYS.includes(pageKey) && !routedPages.includes(pageKey)) return;
     closeRowActionMenu();
     state.page = pageKey;
@@ -220,7 +227,8 @@ export function createToolkitController({ navigate }) {
       page === "calendar" ||
       page === "public-issues" ||
       page === "sebon" ||
-      page === "sebon-approved-detail"
+      page === "sebon-approved-detail" ||
+      page === "sebon-pipeline-detail"
     ) {
       switchPage(page, { updateUrl, replace });
       return;

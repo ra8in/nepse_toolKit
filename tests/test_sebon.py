@@ -255,6 +255,25 @@ def test_sebon_api_routes(monkeypatch) -> None:
     assert detail_resp.json()["symbol"] == "SAMPLE"
     assert client.get("/api/sebon/ipo/approved/MISSING").status_code == 404
 
+    monkeypatch.setattr(
+        "api.index.load_sebon_pipeline_company_detail",
+        lambda category, symbol: (
+            {
+                "category": category,
+                "symbol": symbol,
+                "company_name": "Sample Pipeline Hydro Limited",
+                "stage_number": 3,
+                "price": 100.0,
+            }
+            if symbol == "PIPECO"
+            else None
+        ),
+    )
+    pipe_detail_resp = client.get("/api/sebon/ipo/pipeline/PIPECO")
+    assert pipe_detail_resp.status_code == 200
+    assert pipe_detail_resp.json()["symbol"] == "PIPECO"
+    assert client.get("/api/sebon/ipo/pipeline/MISSING").status_code == 404
+
 
 def test_public_issue_announcement_extractors() -> None:
     from api.sebon.announcements import (

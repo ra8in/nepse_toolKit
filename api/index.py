@@ -58,6 +58,7 @@ from api.sebon.db import (  # noqa: E402
     get_snapshot_meta as get_sebon_snapshot_meta,
     load_approved_company_detail as load_sebon_approved_company_detail,
     load_approved_view as load_sebon_approved_view,
+    load_pipeline_company_detail as load_sebon_pipeline_company_detail,
     load_pipeline_view as load_sebon_pipeline_view,
     load_public_issues_list as load_sebon_public_issues_list,
 )
@@ -753,6 +754,72 @@ async def get_public_issues(issue_type: str = "ipo") -> JSONResponse:
         return JSONResponse(
             status_code=503,
             content={"message": "Public issue data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.get("/api/sebon/{category}/pipeline/{symbol}")
+async def get_sebon_pipeline_company(category: str, symbol: str) -> JSONResponse:
+    """Return full details for one SEBON pipeline company by symbol."""
+    clean_category = category.strip().lower()
+    clean_symbol = symbol.strip().upper()
+    if get_sebon_source_config(clean_category) is None:
+        return JSONResponse(
+            status_code=404,
+            content={"message": f"Unknown SEBON category '{category}'."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not clean_symbol or not clean_symbol.replace("-", "").isalnum():
+        return JSONResponse(
+            status_code=404,
+            content={"message": "Invalid company symbol."},
+            headers={"Cache-Control": "no-store"},
+        )
+    if not sebon_database_configured():
+        return JSONResponse(
+            status_code=503,
+            content={"message": "SEBON Pipeline data is temporarily unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    cache_key = f"nepse:sebon:v1:{clean_category}:pipeline:{clean_symbol}"
+    cached = await redis_cache.get_json(cache_key)
+    if isinstance(cached, dict):
+        return JSONResponse(
+            status_code=200,
+            content=cached,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, sebon-{clean_category}, sebon-{clean_symbol}",
+            },
+        )
+
+    try:
+        payload = await asyncio.to_thread(
+            load_sebon_pipeline_company_detail,
+            clean_category,
+            clean_symbol,
+        )
+        if not payload:
+            return JSONResponse(
+                status_code=404,
+                content={"message": f"Pipeline company '{clean_symbol}' not found."},
+                headers={"Cache-Control": "no-store"},
+            )
+        await redis_cache.set_json(cache_key, payload, ttl_seconds=SEBON_REDIS_TTL_SECONDS)
+        return JSONResponse(
+            status_code=200,
+            content=payload,
+            headers={
+                "Cache-Control": "public, max-age=0, s-maxage=900, stale-while-revalidate=86400",
+                "Vercel-Cache-Tag": f"sebon, sebon-{clean_category}, sebon-{clean_symbol}",
+            },
+        )
+    except Exception:
+        logger.exception("Failed loading SEBON %s/pipeline/%s", clean_category, clean_symbol)
+        return JSONResponse(
+            status_code=503,
+            content={"message": "SEBON Pipeline data is temporarily unavailable."},
             headers={"Cache-Control": "no-store"},
         )
 
