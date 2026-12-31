@@ -70,6 +70,7 @@
     { "source": "/sebon/:subpath*", "destination": "/index.html" },
     { "source": "/approved/:symbol", "destination": "/index.html" },
     { "source": "/public-issues", "destination": "/index.html" },
+    { "source": "/public-issues/:issue_type/:symbol", "destination": "/index.html" },
     { "source": "/public-issues/:symbol", "destination": "/index.html" },
     { "source": "/public-issue", "destination": "/index.html" },
     { "source": "/dividends", "destination": "/index.html" },
@@ -101,6 +102,16 @@
     "sebon-ipo-check": {
       "schedule": "0 5 * * 1-5",
       "path": "/api/sebon/cron?category=ipo",
+      "requestMethod": "POST"
+    },
+    "sebon-fpo-check": {
+      "schedule": "5 5 * * 1-5",
+      "path": "/api/sebon/cron?category=fpo",
+      "requestMethod": "POST"
+    },
+    "sebon-right-check": {
+      "schedule": "10 5 * * 1-5",
+      "path": "/api/sebon/cron?category=right",
       "requestMethod": "POST"
     }
   }

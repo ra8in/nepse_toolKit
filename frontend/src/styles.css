@@ -1907,6 +1907,27 @@ input.input-error {
   grid-template-columns: 1fr;
 }
 
+.div-card-stats.cols-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.sebon-company-link {
+  appearance: none;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.sebon-company-link:hover {
+  color: var(--green);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .div-stat-label {
   display: block;
   font-size: 0.68rem;
@@ -3754,24 +3775,35 @@ input.input-error {
 
 .sebon-table-wrap {
   width: 100%;
-  overflow-x: auto;
+  overflow-x: hidden;
 }
 
 .sebon-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.84rem;
+  font-size: 0.81rem;
+  table-layout: auto;
 }
 
 .sebon-table thead th {
   text-align: left;
-  padding: 11px 12px;
-  font-size: 0.72rem;
+  padding: 10px 8px;
+  font-size: 0.69rem;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   color: var(--text-3);
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
+}
+
+.sebon-table thead th:first-child,
+.sebon-table tbody td:first-child {
+  padding-left: 14px;
+}
+
+.sebon-table thead th:last-child,
+.sebon-table tbody td:last-child {
+  padding-right: 14px;
 }
 
 .sebon-table thead th.num,
@@ -3780,14 +3812,15 @@ input.input-error {
 }
 
 .sebon-table tbody td {
-  padding: 11px 12px;
+  padding: 10px 8px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
+  overflow-wrap: break-word;
 }
 
 .sebon-table tbody td.mono {
   font-family: var(--font-mono);
-  font-size: 0.8rem;
+  font-size: 0.76rem;
   white-space: nowrap;
 }
 
@@ -3803,7 +3836,8 @@ input.input-error {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  min-width: 190px;
+  min-width: 0;
+  max-width: 220px;
 }
 
 .sebon-company-name {
@@ -4433,6 +4467,30 @@ input.input-error {
   color: var(--text-3);
 }
 
+.pi-company-meta-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.pi-card-badges {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  align-self: stretch;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pi-card-cat {
+  font-size: 0.62rem;
+  padding: 1px 6px;
+  line-height: 1.35;
+}
+
 .pi-mobile-cards {
   padding: 10px;
 }
@@ -4481,6 +4539,10 @@ input.input-error {
 
 .pi-date-bs.is-close {
   color: var(--red);
+}
+
+.pi-date-bs.is-closed {
+  color: var(--text-3);
 }
 
 .pi-rate-val {

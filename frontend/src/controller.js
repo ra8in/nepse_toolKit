@@ -889,7 +889,7 @@ export function createToolkitController({ navigate }) {
         </dl>
         ${
           data.fractional_right_units > 0
-            ? '<p class="ledger-note">NEPSE right shares are allotted in whole units only — fractional right shares cannot be applied for.</p>'
+            ? '<p class="ledger-note">NEPSE right shares are allotted in whole units only - fractional right shares cannot be applied for.</p>'
             : ""
         }
       `;

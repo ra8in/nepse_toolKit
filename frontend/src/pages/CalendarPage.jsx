@@ -85,7 +85,7 @@ function formatSigned(value, digits = 2) {
 
 function formatNumber(value, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
-    return "—";
+    return "-";
   }
   return Number(value).toLocaleString("en-US", {
     minimumFractionDigits: digits,
@@ -95,7 +95,7 @@ function formatNumber(value, digits = 2) {
 
 function formatCompactVolume(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
-    return "—";
+    return "-";
   }
   return Number(value).toLocaleString("en-US");
 }
@@ -727,11 +727,16 @@ export function CalendarPage() {
                         key={`${ev.symbol}-${ev.issue_category}-${ev.event}-${idx}`}
                         type="button"
                         className={`cal-detail-issue-pill is-${ev.event}`}
-                        onClick={() => navigate(`/public-issues/${encodeURIComponent(ev.symbol)}`)}
+                        onClick={() =>
+                          navigate(
+                            `/public-issues/${ev.issue_type || "ipo"}/${encodeURIComponent(ev.symbol)}`
+                          )
+                        }
                       >
                         <i className={`cal-issue-dot is-${ev.event}`} />
                         <span>
-                          {ev.company_name} ({ev.issue_category})
+                          {ev.company_name} ({(ev.issue_type || "ipo").toUpperCase()}
+                          {ev.issue_type === "ipo" ? ` · ${ev.issue_category}` : ""})
                         </span>
                         <span className="cal-issue-ev-label">
                           {ev.event === "close"
@@ -925,12 +930,18 @@ export function CalendarPage() {
                     <button
                       type="button"
                       className="cal-issue-company-link"
-                      onClick={() => navigate(`/public-issues/${encodeURIComponent(item.symbol)}`)}
+                      onClick={() =>
+                        navigate(
+                          `/public-issues/${item.issue_type || "ipo"}/${encodeURIComponent(item.symbol)}`
+                        )
+                      }
                     >
                       {item.company_name}
                     </button>
                     <span className={`cal-issue-cat-tag is-${item.issue_category}`}>
-                      {item.issue_category}
+                      {item.issue_type === "ipo"
+                        ? `IPO · ${item.issue_category}`
+                        : (item.issue_type || "ipo").toUpperCase()}
                     </span>
                   </div>
                 </div>

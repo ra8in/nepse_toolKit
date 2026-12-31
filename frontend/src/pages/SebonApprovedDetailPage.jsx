@@ -15,12 +15,12 @@ function cleanCompanyName(name) {
 }
 
 function formatNumber(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   return Number(val).toLocaleString("en-US", { maximumFractionDigits: 0 });
 }
 
 function formatCrore(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   const cr = Number(val) / CRORE;
   if (cr >= 1) {
     return `Rs. ${cr.toLocaleString("en-US", {
@@ -32,7 +32,7 @@ function formatCrore(val) {
 }
 
 function formatPrice(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   const num = Number(val);
   return `Rs. ${Number.isInteger(num) ? num : num.toFixed(2)}`;
 }
@@ -45,7 +45,7 @@ function toPercentValue(val) {
 
 function formatPercent(val) {
   const pct = toPercentValue(val);
-  if (pct === null) return "—";
+  if (pct === null) return "-";
   return `${pct.toFixed(2).replace(/\.00$/, "")}%`;
 }
 
@@ -139,7 +139,7 @@ export function SebonApprovedDetailPage({ category = "ipo", symbol = "" }) {
                 </div>
                 <h2 className="sebon-hero-title">{cleanCompanyName(data.company_name)}</h2>
                 <p className="sebon-sub">
-                  Approved on <strong className="mono">{data.approval_date || "—"}</strong>
+                  Approved on <strong className="mono">{data.approval_date || "-"}</strong>
                   {data.issue_manager ? ` · Issue Manager: ${data.issue_manager}` : ""}
                 </p>
               </div>
@@ -222,7 +222,7 @@ export function SebonApprovedDetailPage({ category = "ipo", symbol = "" }) {
               <dl className="sebon-kv-list">
                 <div>
                   <dt>Issue Manager</dt>
-                  <dd>{data.issue_manager || "—"}</dd>
+                  <dd>{data.issue_manager || "-"}</dd>
                 </div>
                 <div>
                   <dt>Sector</dt>
@@ -230,20 +230,27 @@ export function SebonApprovedDetailPage({ category = "ipo", symbol = "" }) {
                 </div>
                 <div>
                   <dt>Approval Date</dt>
-                  <dd className="mono">{data.approval_date || "—"}</dd>
+                  <dd className="mono">{data.approval_date || "-"}</dd>
                 </div>
               </dl>
             </div>
           </div>
 
           <div className="panel sebon-info-card">
-            <h3 className="sebon-section-heading">Issued for Public</h3>
+            <h3 className="sebon-section-heading">
+              {activeCategory === "right" ? "Right Share Schedule" : "Issued for Public"}
+            </h3>
             <div className="sebon-opening-list">
-              {[
-                { key: "general", label: "General Public" },
-                { key: "foreign", label: "Foreign Employees" },
-                { key: "local", label: "Local / Project-Affected" },
-              ].map(({ key, label }) => {
+              {(activeCategory === "ipo"
+                ? [
+                    { key: "general", label: "General Public" },
+                    { key: "foreign", label: "Foreign Employees" },
+                    { key: "local", label: "Local / Project-Affected" },
+                  ]
+                : activeCategory === "fpo"
+                  ? [{ key: "general", label: "General Public" }]
+                  : [{ key: "shareholders", label: "Existing Shareholders" }]
+              ).map(({ key, label }) => {
                 const match = (data.public_issues || []).find(
                   (pi) => pi.issue_category === key
                 );
@@ -278,7 +285,7 @@ export function SebonApprovedDetailPage({ category = "ipo", symbol = "" }) {
                           <div className="sebon-opening-date-box">
                             <span className="sebon-date-label">Open</span>
                             <span className="mono sebon-date-bs">
-                              {match.opening_date || "—"}
+                              {match.opening_date || "-"}
                             </span>
                             {match.opening_date_ad ? (
                               <span className="mono sebon-date-ad">
@@ -289,7 +296,7 @@ export function SebonApprovedDetailPage({ category = "ipo", symbol = "" }) {
                           <div className="sebon-opening-date-box">
                             <span className="sebon-date-label">Close</span>
                             <span className="mono sebon-date-bs">
-                              {match.closing_date || "—"}
+                              {match.closing_date || "-"}
                             </span>
                             {match.closing_date_ad ? (
                               <span className="mono sebon-date-ad">

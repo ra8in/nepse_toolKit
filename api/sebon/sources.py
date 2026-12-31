@@ -6,9 +6,13 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from api.sebon.parsers import (
+    parse_fpo_approved_pdf,
+    parse_fpo_pipeline_pdf,
     parse_ipo_approved_pdf,
     parse_ipo_pipeline_pdf,
     parse_ipo_stage_pdf,
+    parse_right_approved_pdf,
+    parse_right_pipeline_pdf,
 )
 
 
@@ -37,6 +41,10 @@ def _match_approved_row(_row_text_lower: str, headers: list[str]) -> bool:
     return "title" in headers and "date" in headers
 
 
+def _match_any_pdf_row(_row_text_lower: str, _headers: list[str]) -> bool:
+    return True
+
+
 SEBON_SOURCES: dict[str, dict[str, FeedConfig]] = {
     "ipo": {
         "stage": FeedConfig(
@@ -57,7 +65,35 @@ SEBON_SOURCES: dict[str, dict[str, FeedConfig]] = {
             row_matcher=_match_approved_row,
             parser=parse_ipo_approved_pdf,
         ),
-    }
+    },
+    "fpo": {
+        "pipeline": FeedConfig(
+            feed_type="pipeline",
+            page_url="https://www.sebon.gov.np/fpo-pipeline",
+            row_matcher=_match_any_pdf_row,
+            parser=parse_fpo_pipeline_pdf,
+        ),
+        "approved": FeedConfig(
+            feed_type="approved",
+            page_url="https://www.sebon.gov.np/fpo-approved",
+            row_matcher=_match_any_pdf_row,
+            parser=parse_fpo_approved_pdf,
+        ),
+    },
+    "right": {
+        "pipeline": FeedConfig(
+            feed_type="pipeline",
+            page_url="https://www.sebon.gov.np/right-share-pipeline",
+            row_matcher=_match_any_pdf_row,
+            parser=parse_right_pipeline_pdf,
+        ),
+        "approved": FeedConfig(
+            feed_type="approved",
+            page_url="https://www.sebon.gov.np/right-share-approved",
+            row_matcher=_match_any_pdf_row,
+            parser=parse_right_approved_pdf,
+        ),
+    },
 }
 
 

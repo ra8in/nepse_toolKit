@@ -24,12 +24,12 @@ function cleanCompanyName(name) {
 }
 
 function formatNumber(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   return Number(val).toLocaleString("en-US", { maximumFractionDigits: 0 });
 }
 
 function formatCrore(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   const cr = Number(val) / CRORE;
   if (cr >= 1) {
     return `Rs. ${cr.toLocaleString("en-US", {
@@ -41,7 +41,7 @@ function formatCrore(val) {
 }
 
 function formatPrice(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   const num = Number(val);
   return `Rs. ${Number.isInteger(num) ? num : num.toFixed(2)}`;
 }
@@ -185,7 +185,7 @@ export function SebonPipelineDetailPage({ category = "ipo", symbol = "" }) {
             <div className="panel sebon-stat-card">
               <span className="sebon-stat-label">Net Worth / Share</span>
               <strong className="sebon-stat-value">
-                {data.net_worth_per_share ? formatPrice(data.net_worth_per_share) : "—"}
+                {data.net_worth_per_share ? formatPrice(data.net_worth_per_share) : "-"}
               </strong>
             </div>
           </div>
@@ -218,12 +218,12 @@ export function SebonPipelineDetailPage({ category = "ipo", symbol = "" }) {
                   <dd>
                     {stageNum
                       ? `Stage ${stageNum}${data.stage_name ? `: ${data.stage_name}` : ""}`
-                      : "—"}
+                      : "-"}
                   </dd>
                 </div>
                 <div>
                   <dt>Issue Type</dt>
-                  <dd>{data.issue_type || "—"}</dd>
+                  <dd>{data.issue_type || "-"}</dd>
                 </div>
                 <div>
                   <dt>Sector</dt>
@@ -231,7 +231,7 @@ export function SebonPipelineDetailPage({ category = "ipo", symbol = "" }) {
                 </div>
                 <div>
                   <dt>Issue Manager</dt>
-                  <dd>{data.issue_manager || "—"}</dd>
+                  <dd>{data.issue_manager || "-"}</dd>
                 </div>
               </dl>
             </div>
@@ -241,19 +241,19 @@ export function SebonPipelineDetailPage({ category = "ipo", symbol = "" }) {
               <dl className="sebon-kv-list">
                 <div>
                   <dt>Application Date</dt>
-                  <dd className="mono">{data.application_date || "—"}</dd>
+                  <dd className="mono">{data.application_date || "-"}</dd>
                 </div>
                 <div>
                   <dt>Comment Date</dt>
-                  <dd className="mono">{data.comment_date || "—"}</dd>
+                  <dd className="mono">{data.comment_date || "-"}</dd>
                 </div>
                 <div>
                   <dt>Reply Date</dt>
-                  <dd className="mono">{data.reply_date || "—"}</dd>
+                  <dd className="mono">{data.reply_date || "-"}</dd>
                 </div>
                 <div>
                   <dt>Commercial Operation Date</dt>
-                  <dd className="mono">{data.cod || "—"}</dd>
+                  <dd className="mono">{data.cod || "-"}</dd>
                 </div>
               </dl>
             </div>

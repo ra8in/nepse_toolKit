@@ -22,6 +22,15 @@ export function getRouteView(rawPath) {
   if (cleaned === "public-issues" || cleaned === "public-issue") {
     return { page: "public-issues", tab: "buysell" };
   }
+  const publicIssueTypedMatch = cleaned.match(/^public-issues?\/(ipo|fpo|right)\/([a-z0-9-]+)$/);
+  if (publicIssueTypedMatch) {
+    return {
+      page: "sebon-approved-detail",
+      tab: "buysell",
+      sebonCategory: publicIssueTypedMatch[1],
+      symbol: publicIssueTypedMatch[2].toUpperCase(),
+    };
+  }
   const publicIssueDetailMatch = cleaned.match(/^public-issues?\/([a-z0-9-]+)$/);
   if (publicIssueDetailMatch) {
     return {

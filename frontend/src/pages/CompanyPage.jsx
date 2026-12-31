@@ -62,7 +62,7 @@ function eventTime(item) {
 
 function formatPrice(value) {
   const price = Number(value);
-  if (!Number.isFinite(price) || price <= 0) return "—";
+  if (!Number.isFinite(price) || price <= 0) return "-";
   return `Rs ${formatNepaliNumber(price, 2)}`;
 }
 
@@ -136,7 +136,7 @@ function companyHistory(items) {
 }
 
 function formatAnnouncedText(item) {
-  if (!item?.announcement_date) return "—";
+  if (!item?.announcement_date) return "-";
   return item.announcement_time
     ? `${item.announcement_date} ${item.announcement_time}`
     : item.announcement_date;
@@ -385,15 +385,15 @@ export function CompanyPage({ symbol }) {
               </div>
               <div className="panel company-stat">
                 <span>Latest fiscal year</span>
-                <strong>{latest?.fiscal_year ? formatFyShort(latest.fiscal_year) : "—"}</strong>
+                <strong>{latest?.fiscal_year ? formatFyShort(latest.fiscal_year) : "-"}</strong>
               </div>
               <div className="panel company-stat">
                 <span>Latest book close</span>
-                <strong>{latest?.book_close_date || "—"}</strong>
+                <strong>{latest?.book_close_date || "-"}</strong>
               </div>
               <div className="panel company-stat">
                 <span>Latest announced</span>
-                <strong>{latest?.announcement_date || "—"}</strong>
+                <strong>{latest?.announcement_date || "-"}</strong>
                 {latest?.announcement_time && (
                   <small className="company-stat-sub">{latest.announcement_time}</small>
                 )}
@@ -467,7 +467,7 @@ export function CompanyPage({ symbol }) {
                           <div className="sym-cell">
                             <div className="sym-top">
                               <span className="fy-pill">
-                                {item.fiscal_year ? formatFyShort(item.fiscal_year) : "FY —"}
+                                {item.fiscal_year ? formatFyShort(item.fiscal_year) : "FY -"}
                               </span>
                               <span className={`status-tag ${statusTagClass(item.status)}`}>
                                 {item.status_label || item.status || "Proposed"}
@@ -538,7 +538,7 @@ export function CompanyPage({ symbol }) {
                       <div className="sym-cell">
                         <div className="sym-top">
                           <span className="fy-pill">
-                            {item.fiscal_year ? formatFyShort(item.fiscal_year) : "FY —"}
+                            {item.fiscal_year ? formatFyShort(item.fiscal_year) : "FY -"}
                           </span>
                           {!isRightOnly && rightNum > 0 && (
                             <span className="status-tag agm">Right {rightNum.toFixed(2)}%</span>

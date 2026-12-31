@@ -161,8 +161,17 @@ def sync_missing_public_issues(
     # Find approved symbols that have at least one unannounced category
     missing_symbols_set: set[str] = set()
     all_symbols_set: set[str] = set()
-    for cat in ("general", "foreign", "local"):
-        for item in categories.get(cat, []):
+    if category == "ipo":
+        for cat in ("general", "foreign", "local"):
+            for item in categories.get(cat, []):
+                sym = str(item.get("symbol") or "").strip().upper()
+                if not sym:
+                    continue
+                all_symbols_set.add(sym)
+                if not item.get("opening_date"):
+                    missing_symbols_set.add(sym)
+    else:
+        for item in listing.get("items", []):
             sym = str(item.get("symbol") or "").strip().upper()
             if not sym:
                 continue
@@ -275,9 +284,18 @@ def sync_sebon_category(category: str = "ipo", *, force: bool = False) -> dict[s
                     merged_items = pipe_items
                     source_feed = "pipeline"
 
-                stages = ensure_final_stage((stage_parsed or {}).get("stages", []))
-                as_on = (stage_parsed or {}).get("as_on", "")
-                fiscal_year = (stage_parsed or {}).get("fiscal_year", "")
+                raw_stages = (
+                    (stage_parsed or {}).get("stages")
+                    or (pipe_parsed or {}).get("stages")
+                    or []
+                )
+                stages = ensure_final_stage(raw_stages) if category == "ipo" else raw_stages
+                as_on = (stage_parsed or {}).get("as_on") or (pipe_parsed or {}).get("as_on") or ""
+                fiscal_year = (
+                    (stage_parsed or {}).get("fiscal_year")
+                    or (pipe_parsed or {}).get("fiscal_year")
+                    or ""
+                )
 
                 old_view = load_pipeline_view(category)
                 changes = diff_pipeline_items(old_view.get("items", []), merged_items)

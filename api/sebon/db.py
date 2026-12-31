@@ -884,9 +884,8 @@ def _issue_status(opening_date: str, closing_date: str, today_bs: str) -> str:
 
 
 def load_public_issues_list(issue_type: str = "ipo") -> dict[str, Any]:
-    """Return approved companies paired with their public issue schedule per category (DB-only fields omitted)."""
+    """Return approved companies paired with their public issue schedule (DB-only fields omitted)."""
     clean_type = (issue_type or "ipo").strip().lower()
-    categories = ("general", "foreign", "local")
     today_bs = _today_bs_iso()
     with _connect() as conn:
         approved_rows = conn.execute(
@@ -896,7 +895,9 @@ def load_public_issues_list(issue_type: str = "ipo") -> dict[str, Any]:
                    approval_date
             FROM sebon_approved_items
             WHERE issue_category = %s
-            ORDER BY raw_order ASC
+            ORDER BY CASE WHEN COALESCE(approval_date, '') = '' THEN 1 ELSE 0 END ASC,
+                     approval_date DESC,
+                     raw_order ASC
             """,
             (clean_type,),
         ).fetchall()
@@ -910,6 +911,66 @@ def load_public_issues_list(issue_type: str = "ipo") -> dict[str, Any]:
             (clean_type,),
         ).fetchall()
 
+    def _date_int(value: str) -> int:
+        cleaned = (value or "").replace("-", "")
+        return int(cleaned) if cleaned.isdigit() else 0
+
+    status_rank = {"open": 0, "upcoming": 1, "not_announced": 2, "closed": 3}
+
+    if clean_type != "ipo":
+        by_sym: dict[str, dict[str, Any]] = {}
+        for ir in issue_rows:
+            prev = by_sym.get(ir["symbol"])
+            if prev is None or (ir.get("opening_date") or "") > (prev.get("opening_date") or ""):
+                by_sym[ir["symbol"]] = ir
+
+        default_cat = "shareholders" if clean_type == "right" else "general"
+        items: list[dict[str, Any]] = []
+        for ar in approved_rows:
+            sym = str(ar.get("symbol") or "").strip().upper()
+            match = by_sym.get(sym)
+            open_dt = (match.get("opening_date") if match else "") or ""
+            close_dt = (match.get("closing_date") if match else "") or ""
+            status = _issue_status(open_dt, close_dt, today_bs)
+            units = _float_or_none(match.get("units")) if match and match.get("units") is not None else _float_or_none(ar.get("public_issue_size"))
+            items.append(
+                {
+                    "company_key": ar["company_key"],
+                    "symbol": sym,
+                    "company_name": ar["company_name"],
+                    "sector": ar.get("sector") or "Others",
+                    "rate": _float_or_none(ar.get("rate")),
+                    "issue_manager": ar.get("issue_manager") or "",
+                    "approval_date": ar.get("approval_date") or "",
+                    "issue_type": clean_type,
+                    "issue_category": (match.get("issue_category") if match else default_cat) or default_cat,
+                    "opening_date": open_dt,
+                    "opening_date_ad": _bs_to_ad_iso(open_dt),
+                    "closing_date": close_dt,
+                    "closing_date_ad": _bs_to_ad_iso(close_dt),
+                    "units": units,
+                    "location": "",
+                    "announced": bool(open_dt),
+                    "status": status,
+                }
+            )
+        items.sort(
+            key=lambda item: (
+                status_rank.get(item["status"], 4),
+                _date_int(item["opening_date"])
+                if item["status"] in {"open", "upcoming"}
+                else -_date_int(item["opening_date"]),
+                item["company_name"].lower(),
+            )
+        )
+        return {
+            "issue_type": clean_type,
+            "today_bs": today_bs,
+            "categories": {},
+            "items": items,
+        }
+
+    categories = ("general", "foreign", "local")
     by_sym_cat: dict[tuple[str, str], dict[str, Any]] = {}
     for ir in issue_rows:
         by_sym_cat[(ir["symbol"], ir["issue_category"])] = ir
@@ -944,17 +1005,10 @@ def load_public_issues_list(issue_type: str = "ipo") -> dict[str, Any]:
                 }
             )
 
-    def _date_int(value: str) -> int:
-        cleaned = (value or "").replace("-", "")
-        return int(cleaned) if cleaned.isdigit() else 0
-
-    status_rank = {"open": 0, "upcoming": 1, "not_announced": 2, "closed": 3}
     for cat in categories:
         grouped[cat].sort(
             key=lambda item: (
                 status_rank.get(item["status"], 4),
-                # Open & Upcoming: soonest opening date first (ascending).
-                # Closed: most recent first (descending).
                 _date_int(item["opening_date"])
                 if item["status"] in {"open", "upcoming"}
                 else -_date_int(item["opening_date"]),

@@ -342,8 +342,8 @@ def extract_location(message: str) -> str:
 
 
 def is_public_issue_notice(message: str, issue_type: str, opening_date: str | None) -> bool:
-    """Keep only offer-letter / date-bearing IPO or FPO notices; skip opening/closing/allotted noise."""
-    if issue_type not in {"ipo", "fpo"}:
+    """Keep only offer-letter / date-bearing IPO, FPO, or Right notices."""
+    if issue_type not in {"ipo", "fpo", "right"}:
         return False
     lower = (message or "").lower()
     if any(
@@ -509,7 +509,8 @@ class PublicIssueExtractor:
                 ann_date = _date_to_bs_iso(item.get("announcement_date", ""))
                 ann_time = f"{ann_date} {detail_time}".strip()
 
-                groups = extract_audience_groups(title) or [{"category": "general", "start": 0}]
+                default_cat = "shareholders" if issue_type == "right" else "general"
+                groups = extract_audience_groups(title) or [{"category": default_cat, "start": 0}]
                 units = extract_unit_mentions(title)
                 group_units: list[float | None] = [None] * len(groups)
                 for u_pos, u_qty in units:

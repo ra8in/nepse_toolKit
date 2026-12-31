@@ -22,12 +22,12 @@ const SORT_OPTIONS = [
 ];
 
 function formatNumber(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   return Number(val).toLocaleString("en-US", { maximumFractionDigits: 0 });
 }
 
 function formatCrore(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   const cr = Number(val) / CRORE;
   if (cr >= 1) {
     return `Rs. ${cr.toLocaleString("en-US", {
@@ -39,7 +39,7 @@ function formatCrore(val) {
 }
 
 function formatPrice(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   const num = Number(val);
   return `Rs. ${Number.isInteger(num) ? num : num.toFixed(2)}`;
 }
@@ -54,7 +54,7 @@ function formatPercent(val) {
 function formatUnitsWithPercent(units, pctVal) {
   const formattedUnits = formatNumber(units);
   const pct = formatPercent(pctVal);
-  if (formattedUnits === "—") return "—";
+  if (formattedUnits === "-") return "-";
   return pct ? `${formattedUnits} (${pct})` : formattedUnits;
 }
 
@@ -410,10 +410,18 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
               >
                 IPO
               </button>
-              <button type="button" className="sebon-pill disabled" disabled title="Coming soon">
+              <button
+                type="button"
+                className={`sebon-pill ${activeCategory === "fpo" ? "active" : ""}`}
+                onClick={() => navigate(`/sebon/fpo/${activeFeed}`)}
+              >
                 FPO
               </button>
-              <button type="button" className="sebon-pill disabled" disabled title="Coming soon">
+              <button
+                type="button"
+                className={`sebon-pill ${activeCategory === "right" ? "active" : ""}`}
+                onClick={() => navigate(`/sebon/right/${activeFeed}`)}
+              >
                 Right
               </button>
             </div>
@@ -629,16 +637,22 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                         }
                       };
                       return (
-                        <tr
-                          key={item.company_key}
-                          className={`sebon-row ${canOpen ? "clickable" : ""}`}
-                          onClick={openPipelineDetail}
-                        >
+                        <tr key={item.company_key} className="sebon-row">
                           <td>
                             <div className="sebon-company-cell">
-                              <span className="sebon-company-name">
-                                {cleanCompanyName(item.company_name)}
-                              </span>
+                              {canOpen ? (
+                                <button
+                                  type="button"
+                                  className="sebon-company-name sebon-company-link"
+                                  onClick={openPipelineDetail}
+                                >
+                                  {cleanCompanyName(item.company_name)}
+                                </button>
+                              ) : (
+                                <span className="sebon-company-name">
+                                  {cleanCompanyName(item.company_name)}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td>{item.sector || "Others"}</td>
@@ -648,12 +662,12 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                                 S{item.stage_number}
                               </span>
                             ) : (
-                              "—"
+                              "-"
                             )}
                           </td>
                           <td className="num mono">{formatNumber(item.share_quantity)}</td>
                           <td className="num mono">{formatPrice(item.price)}</td>
-                          <td>{item.issue_manager || "—"}</td>
+                          <td>{item.issue_manager || "-"}</td>
                         </tr>
                       );
                     })}
@@ -676,20 +690,28 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                       const canOpen = Boolean(item.symbol);
                       const openDetail = () => {
                         if (canOpen) {
-                          navigate(`/public-issues/${encodeURIComponent(item.symbol)}`);
+                          navigate(
+                            `/public-issues/${activeCategory}/${encodeURIComponent(item.symbol)}`
+                          );
                         }
                       };
                       return (
-                        <tr
-                          key={item.company_key}
-                          className={`sebon-row ${canOpen ? "clickable" : ""}`}
-                          onClick={openDetail}
-                        >
+                        <tr key={item.company_key} className="sebon-row">
                           <td>
                             <div className="sebon-company-cell">
-                              <span className="sebon-company-name">
-                                {cleanCompanyName(item.company_name)}
-                              </span>
+                              {canOpen ? (
+                                <button
+                                  type="button"
+                                  className="sebon-company-name sebon-company-link"
+                                  onClick={openDetail}
+                                >
+                                  {cleanCompanyName(item.company_name)}
+                                </button>
+                              ) : (
+                                <span className="sebon-company-name">
+                                  {cleanCompanyName(item.company_name)}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td>{item.sector || "Others"}</td>
@@ -700,8 +722,8 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                             )}
                           </td>
                           <td className="num mono">{formatPrice(item.rate)}</td>
-                          <td>{item.issue_manager || "—"}</td>
-                          <td className="mono">{item.approval_date || "—"}</td>
+                          <td>{item.issue_manager || "-"}</td>
+                          <td className="mono">{item.approval_date || "-"}</td>
                         </tr>
                       );
                     })}
@@ -710,43 +732,42 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
               )}
             </div>
 
-            <div className="sebon-mobile-list">
+            <div className="dividends-cards pi-mobile-cards">
               {pagedItems.map((item) => {
-                const isOpen = expandedKey === item.company_key;
-                const hasExtra =
-                  activeFeed === "pipeline" &&
-                  Boolean(
-                    item.comment_date ||
-                      item.reply_date ||
-                      item.net_worth_per_share ||
-                      item.cod ||
-                      item.remarks ||
-                      item.circular_notes
-                  );
-
                 const canOpenApproved = activeFeed === "approved" && Boolean(item.symbol);
                 const canOpenPipeline = activeFeed === "pipeline" && Boolean(item.symbol);
+                const handleOpenName = () => {
+                  if (canOpenApproved) {
+                    navigate(
+                      `/public-issues/${activeCategory}/${encodeURIComponent(item.symbol)}`
+                    );
+                  } else if (canOpenPipeline) {
+                    navigate(
+                      `/sebon/${activeCategory}/pipeline/${encodeURIComponent(item.symbol)}`
+                    );
+                  }
+                };
+                const canOpen = canOpenApproved || canOpenPipeline;
 
                 return (
-                  <article
-                    key={`${item.company_key}-card`}
-                    className={`sebon-card ${hasExtra || canOpenApproved || canOpenPipeline ? "clickable" : ""} ${isOpen ? "expanded" : ""}`}
-                    onClick={() => {
-                      if (canOpenApproved) {
-                        navigate(`/public-issues/${encodeURIComponent(item.symbol)}`);
-                      } else if (canOpenPipeline) {
-                        navigate(
-                          `/sebon/${activeCategory}/pipeline/${encodeURIComponent(item.symbol)}`
-                        );
-                      } else if (hasExtra) {
-                        setExpandedKey(isOpen ? null : item.company_key);
-                      }
-                    }}
-                  >
-                    <div className="sebon-card-head">
-                      <h3 className="sebon-card-name">
-                        {cleanCompanyName(item.company_name)}
-                      </h3>
+                  <article key={`${item.company_key}-card`} className="div-card">
+                    <div className="div-card-head">
+                      <div className="sym-cell">
+                        {canOpen ? (
+                          <button
+                            type="button"
+                            className="pi-card-company sebon-company-link"
+                            onClick={handleOpenName}
+                          >
+                            {cleanCompanyName(item.company_name)}
+                          </button>
+                        ) : (
+                          <span className="pi-card-company">
+                            {cleanCompanyName(item.company_name)}
+                          </span>
+                        )}
+                        <span className="sym-name">{item.sector || "Others"}</span>
+                      </div>
                       {activeFeed === "pipeline" ? (
                         item.stage_number ? (
                           <span className={`sebon-stage-badge ${getStageTone(item.stage_number)}`}>
@@ -755,27 +776,17 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                         ) : null
                       ) : (
                         <span className="sebon-card-date mono">
-                          {item.approval_date || "—"}
+                          {item.approval_date || "-"}
                         </span>
                       )}
                     </div>
 
-                    <div className="sebon-card-meta">
-                      <span>{item.sector || "Others"}</span>
-                      {item.issue_manager && (
-                        <>
-                          <span className="sebon-dot">•</span>
-                          <span>{item.issue_manager}</span>
-                        </>
-                      )}
-                    </div>
-
-                    <div className="sebon-card-metrics two-col">
+                    <div className="div-card-stats cols-2">
                       <div>
-                        <span className="sebon-metric-label">
+                        <span className="div-stat-label">
                           {activeFeed === "approved" ? "Public Units" : "Units"}
                         </span>
-                        <span className="sebon-metric-val mono">
+                        <span className="div-stat-val">
                           {activeFeed === "approved"
                             ? formatUnitsWithPercent(
                                 item.public_issue_size,
@@ -785,71 +796,21 @@ export function SebonPage({ category = "ipo", feed = "pipeline" }) {
                         </span>
                       </div>
                       <div>
-                        <span className="sebon-metric-label">
+                        <span className="div-stat-label">
                           {activeFeed === "approved" ? "Rate" : "Price"}
                         </span>
-                        <span className="sebon-metric-val mono">
+                        <span className="div-stat-val pi-rate-val">
                           {formatPrice(activeFeed === "approved" ? item.rate : item.price)}
                         </span>
                       </div>
                     </div>
 
-                    {activeFeed === "pipeline" && hasExtra && (
-                      <div className="sebon-card-foot">
-                        <span className="sebon-card-toggle">
-                          {isOpen ? "Hide details ▲" : "Details ▼"}
-                        </span>
-                      </div>
-                    )}
-
-                    {isOpen && activeFeed === "pipeline" && (
-                      <div className="sebon-card-details">
-                        <div>
-                          <span className="sebon-detail-label">Stage</span>
-                          <span>
-                            {item.stage_number
-                              ? `Stage ${item.stage_number}: ${item.stage_name}`
-                              : "—"}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="sebon-detail-label">Issue Type</span>
-                          <span>{item.issue_type || "—"}</span>
-                        </div>
-                        <div>
-                          <span className="sebon-detail-label">Comment Date</span>
-                          <span className="mono">{item.comment_date || "—"}</span>
-                        </div>
-                        <div>
-                          <span className="sebon-detail-label">Reply Date</span>
-                          <span className="mono">{item.reply_date || "—"}</span>
-                        </div>
-                        <div>
-                          <span className="sebon-detail-label">Net Worth / Share</span>
-                          <span className="mono">
-                            {item.net_worth_per_share
-                              ? `Rs. ${item.net_worth_per_share}`
-                              : "—"}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="sebon-detail-label">COD</span>
-                          <span className="mono">{item.cod || "—"}</span>
-                        </div>
-                        {item.remarks && (
-                          <div className="sebon-detail-wide">
-                            <span className="sebon-detail-label">Remarks</span>
-                            <span>{item.remarks}</span>
-                          </div>
-                        )}
-                        {item.circular_notes && (
-                          <div className="sebon-detail-wide">
-                            <span className="sebon-detail-label">Notes</span>
-                            <span>{item.circular_notes}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                    <div className="div-card-foot">
+                      <span>{item.issue_manager || "-"}</span>
+                      {activeFeed === "pipeline" && item.stage_name ? (
+                        <span>{item.stage_name}</span>
+                      ) : null}
+                    </div>
                   </article>
                 );
               })}

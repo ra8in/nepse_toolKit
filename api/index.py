@@ -657,10 +657,10 @@ async def post_public_issues_check_updates(
 ) -> JSONResponse:
     """Independent Public Issue update check: only scrapes approved symbols missing dates."""
     clean_type = issue_type.strip().lower()
-    if clean_type not in {"ipo", "fpo"}:
+    if clean_type not in {"ipo", "fpo", "right"}:
         return JSONResponse(
             status_code=400,
-            content={"message": "Use issue_type='ipo' or 'fpo'."},
+            content={"message": "Use issue_type='ipo', 'fpo', or 'right'."},
             headers={"Cache-Control": "no-store"},
         )
     if not sebon_database_configured():
@@ -715,10 +715,10 @@ async def post_public_issues_check_updates(
 async def get_public_issues(issue_type: str = "ipo") -> JSONResponse:
     """Return approved companies grouped by General / Foreign / Local public issue schedule."""
     clean_type = issue_type.strip().lower()
-    if clean_type not in {"ipo", "fpo"}:
+    if clean_type not in {"ipo", "fpo", "right"}:
         return JSONResponse(
             status_code=400,
-            content={"message": "Use issue_type='ipo' or 'fpo'."},
+            content={"message": "Use issue_type='ipo', 'fpo', or 'right'."},
             headers={"Cache-Control": "no-store"},
         )
     if not sebon_database_configured():
@@ -1099,6 +1099,7 @@ FRONTEND_INDEX = FRONTEND_DIST_DIR / "index.html"
 @app.get("/approved/{symbol}", include_in_schema=False)
 @app.get("/public-issues", include_in_schema=False)
 @app.get("/public-issues/{symbol}", include_in_schema=False)
+@app.get("/public-issues/{issue_type}/{symbol}", include_in_schema=False)
 @app.get("/public-issue", include_in_schema=False)
 @app.get("/dividends", include_in_schema=False)
 @app.get("/latest-dividends", include_in_schema=False)

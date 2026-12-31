@@ -1,11 +1,25 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 
+const ISSUE_TYPE_TABS = [
+  { id: "ipo", label: "IPO" },
+  { id: "fpo", label: "FPO" },
+  { id: "right", label: "Right" },
+];
+
 const CATEGORY_TABS = [
+  { id: "all", label: "All" },
   { id: "general", label: "General" },
   { id: "foreign", label: "Foreign" },
   { id: "local", label: "Local" },
 ];
+
+const STATUS_RANK = { open: 0, upcoming: 1, not_announced: 2, closed: 3 };
+
+function dateToInt(value) {
+  const cleaned = String(value || "").replace(/-/g, "");
+  return /^\d+$/.test(cleaned) ? Number(cleaned) : 0;
+}
 
 function cleanCompanyName(name) {
   if (!name) return "";
@@ -19,31 +33,32 @@ function cleanCompanyName(name) {
 }
 
 function formatDistrictOnly(location) {
-  if (!location) return "—";
+  if (!location) return "-";
   const text = String(location).trim();
   const distMatch = text.match(/^(.*?District)\b/i);
   if (distMatch) return distMatch[1].trim();
-  return text.split(",")[0].trim() || "—";
+  return text.split(",")[0].trim() || "-";
 }
 
 function formatNumber(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   return Number(val).toLocaleString("en-US", { maximumFractionDigits: 0 });
 }
 
 function formatPrice(val) {
-  if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
   const num = Number(val);
   return `Rs. ${Number.isInteger(num) ? num : num.toFixed(2)}`;
 }
 
-function renderDateValue(bsVal, adVal, kind = "") {
+function renderDateValue(bsVal, adVal, kind = "", status = "") {
   if (!bsVal) {
     return <span className="pi-not-announced">Not announced</span>;
   }
+  const colorClass = status === "closed" ? " is-closed" : kind ? ` is-${kind}` : "";
   return (
     <span className="pi-date-stack">
-      <span className={`pi-date-bs${kind ? ` is-${kind}` : ""}`}>{bsVal}</span>
+      <span className={`pi-date-bs${colorClass}`}>{bsVal}</span>
       {adVal ? <span className="pi-date-ad">{adVal} AD</span> : null}
     </span>
   );
@@ -71,7 +86,8 @@ function renderStatusBadge(status) {
 
 export function PublicIssuesPage() {
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState("general");
+  const [issueType, setIssueType] = useState("ipo");
+  const [activeTab, setActiveTab] = useState("all");
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -85,8 +101,9 @@ export function PublicIssuesPage() {
     let cancelled = false;
     setLoading(true);
     setError("");
+    setCheckMsg("");
 
-    fetch("/api/public-issues?issue_type=ipo")
+    fetch(`/api/public-issues?issue_type=${issueType}`)
       .then(async (res) => {
         const body = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -111,14 +128,14 @@ export function PublicIssuesPage() {
     return () => {
       cancelled = true;
     };
-  }, [reloadTick]);
+  }, [issueType, reloadTick]);
 
   const handleCheckUpdates = async () => {
     if (checking) return;
     setChecking(true);
     setCheckMsg("");
     try {
-      const res = await fetch("/api/public-issues/check-updates?issue_type=ipo", {
+      const res = await fetch(`/api/public-issues/check-updates?issue_type=${issueType}`, {
         method: "POST",
       });
       const body = await res.json().catch(() => ({}));
@@ -137,7 +154,7 @@ export function PublicIssuesPage() {
         setCheckMsg("Already up to date.");
       } else if (body.records_saved > 0) {
         setCheckTone("success");
-        setCheckMsg("Updated IPO opening dates.");
+        setCheckMsg(`Updated ${issueType.toUpperCase()} opening dates.`);
         setReloadTick((t) => t + 1);
       } else {
         setCheckTone("info");
@@ -152,19 +169,42 @@ export function PublicIssuesPage() {
   };
 
   const rows = useMemo(() => {
-    const list = data?.categories?.[activeTab] || [];
+    let list;
+    if (issueType !== "ipo") {
+      list = data?.items || [];
+    } else if (activeTab === "all") {
+      const cats = data?.categories || {};
+      list = [
+        ...(cats.general || []),
+        ...(cats.foreign || []),
+        ...(cats.local || []),
+      ].sort((a, b) => {
+        const ra = STATUS_RANK[a.status] ?? 4;
+        const rb = STATUS_RANK[b.status] ?? 4;
+        if (ra !== rb) return ra - rb;
+        const da = dateToInt(a.opening_date);
+        const db = dateToInt(b.opening_date);
+        if (a.status === "open" || a.status === "upcoming") {
+          if (da !== db) return da - db;
+        } else if (da !== db) {
+          return db - da;
+        }
+        return String(a.company_name || "").localeCompare(String(b.company_name || ""));
+      });
+    } else {
+      list = data?.categories?.[activeTab] || [];
+    }
     const q = search.trim().toLowerCase();
     if (!q) return list;
     return list.filter((item) => {
-      const hay = `${item.company_name || ""} ${item.sector || ""} ${item.issue_manager || ""} ${item.location || ""}`.toLowerCase();
+      const hay = `${item.company_name || ""} ${item.sector || ""} ${item.issue_category || ""} ${item.issue_manager || ""} ${item.location || ""}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [data, activeTab, search]);
+  }, [data, issueType, activeTab, search]);
 
   const openDetail = (item) => {
-    if (item.symbol) {
-      navigate(`/public-issues/${encodeURIComponent(item.symbol)}`);
-    }
+    if (!item.symbol) return;
+    navigate(`/public-issues/${issueType}/${encodeURIComponent(item.symbol)}`);
   };
 
   return (
@@ -175,33 +215,55 @@ export function PublicIssuesPage() {
             <span className="home-eyebrow">Primary Market</span>
             <h2 className="sebon-title">Public Issue</h2>
             <p className="sebon-sub">
-              Upcoming and announced IPO opening dates by investor category.
+              {issueType === "ipo"
+                ? "Upcoming and announced IPO opening dates by investor category."
+                : issueType === "fpo"
+                  ? "Approved FPO issues for the general public."
+                  : "Approved right share issues for existing shareholders."}
             </p>
           </div>
-          <button
-            type="button"
-            className="sebon-check-btn"
-            onClick={handleCheckUpdates}
-            disabled={checking}
-          >
-            <svg
-              className={checking ? "sebon-spin" : ""}
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              aria-hidden="true"
+          <div className="sebon-header-actions">
+            <button
+              type="button"
+              className="sebon-check-btn"
+              onClick={handleCheckUpdates}
+              disabled={checking}
             >
-              <path
-                d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            {checking ? "Checking..." : "Check Updates"}
-          </button>
+              <svg
+                className={checking ? "sebon-spin" : ""}
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              {checking ? "Checking..." : "Check Updates"}
+            </button>
+
+            <div className="sebon-category-row" aria-label="Issue types">
+              {ISSUE_TYPE_TABS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  className={`sebon-pill ${issueType === t.id ? "active" : ""}`}
+                  onClick={() => {
+                    setIssueType(t.id);
+                    if (t.id === "ipo") setActiveTab("all");
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
         {checkMsg && (
@@ -210,23 +272,25 @@ export function PublicIssuesPage() {
           </div>
         )}
 
-        <div className="sebon-feed-tabs" role="tablist" aria-label="Public issue categories">
-          {CATEGORY_TABS.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`sebon-tab ${active ? "active" : ""}`}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
+        {issueType === "ipo" && (
+          <div className="sebon-feed-tabs" role="tablist" aria-label="Public issue categories">
+            {CATEGORY_TABS.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`sebon-tab ${active ? "active" : ""}`}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <div className="panel pi-search-panel">
@@ -234,7 +298,7 @@ export function PublicIssuesPage() {
           type="search"
           className="sebon-input"
           placeholder={
-            activeTab === "local"
+            activeTab === "local" || activeTab === "all"
               ? "Search company, sector, district, or issue manager..."
               : "Search company, sector, or issue manager..."
           }
@@ -269,30 +333,45 @@ export function PublicIssuesPage() {
                 </thead>
                 <tbody>
                   {rows.map((item) => (
-                    <tr
-                      key={`${item.company_key}-${activeTab}`}
-                      className={`sebon-row ${item.symbol ? "clickable" : ""}`}
-                      onClick={() => openDetail(item)}
-                    >
+                    <tr key={`${item.company_key}-${item.issue_category}`} className="sebon-row">
                       <td>
                         <div className="sebon-company-cell">
-                          <span className="sebon-company-name">
-                            {cleanCompanyName(item.company_name)}
-                          </span>
-                          {activeTab === "local" && item.location ? (
-                            <span className="pi-company-loc">
-                              {formatDistrictOnly(item.location)}
+                          {item.symbol ? (
+                            <button
+                              type="button"
+                              className="sebon-company-name sebon-company-link"
+                              onClick={() => openDetail(item)}
+                            >
+                              {cleanCompanyName(item.company_name)}
+                            </button>
+                          ) : (
+                            <span className="sebon-company-name">
+                              {cleanCompanyName(item.company_name)}
+                            </span>
+                          )}
+                          {issueType === "ipo" && (activeTab === "all" || (activeTab === "local" && item.location)) ? (
+                            <span className="pi-company-meta-row">
+                              {activeTab === "all" ? (
+                                <span className={`cal-issue-cat-tag is-${item.issue_category}`}>
+                                  {item.issue_category}
+                                </span>
+                              ) : null}
+                              {activeTab === "local" && item.location ? (
+                                <span className="pi-company-loc">
+                                  {formatDistrictOnly(item.location)}
+                                </span>
+                              ) : null}
                             </span>
                           ) : null}
                         </div>
                       </td>
                       <td>{item.sector || "Others"}</td>
-                      <td className="mono">{renderDateValue(item.opening_date, item.opening_date_ad, "open")}</td>
-                      <td className="mono">{renderDateValue(item.closing_date, item.closing_date_ad, "close")}</td>
+                      <td className="mono">{renderDateValue(item.opening_date, item.opening_date_ad, "open", item.status)}</td>
+                      <td className="mono">{renderDateValue(item.closing_date, item.closing_date_ad, "close", item.status)}</td>
                       <td>{renderStatusBadge(item.status)}</td>
                       <td className="num mono">{renderUnitsValue(item.units)}</td>
                       <td className="num mono pi-rate-val">{formatPrice(item.rate)}</td>
-                      <td>{item.issue_manager || "—"}</td>
+                      <td>{item.issue_manager || "-"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -301,16 +380,22 @@ export function PublicIssuesPage() {
 
             <div className="dividends-cards pi-mobile-cards">
               {rows.map((item) => (
-                <article
-                  key={`${item.company_key}-${activeTab}-card`}
-                  className={`div-card${item.symbol ? " pi-card-clickable" : ""}`}
-                  onClick={() => openDetail(item)}
-                >
+                <article key={`${item.company_key}-${item.issue_category}-card`} className="div-card">
                   <div className="div-card-head">
                     <div className="sym-cell">
-                      <span className="pi-card-company">
-                        {cleanCompanyName(item.company_name)}
-                      </span>
+                      {item.symbol ? (
+                        <button
+                          type="button"
+                          className="pi-card-company sebon-company-link"
+                          onClick={() => openDetail(item)}
+                        >
+                          {cleanCompanyName(item.company_name)}
+                        </button>
+                      ) : (
+                        <span className="pi-card-company">
+                          {cleanCompanyName(item.company_name)}
+                        </span>
+                      )}
                       <span className="sym-name">
                         {item.sector || "Others"}
                         {activeTab === "local" && item.location
@@ -318,20 +403,27 @@ export function PublicIssuesPage() {
                           : ""}
                       </span>
                     </div>
-                    {renderStatusBadge(item.status)}
+                    <div className="pi-card-badges">
+                      {renderStatusBadge(item.status)}
+                      {issueType === "ipo" && activeTab === "all" ? (
+                        <span className={`cal-issue-cat-tag is-${item.issue_category} pi-card-cat`}>
+                          {item.issue_category}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
 
                   <div className="div-card-stats">
                     <div>
                       <span className="div-stat-label">Open</span>
                       <span className="div-stat-val">
-                        {renderDateValue(item.opening_date, item.opening_date_ad, "open")}
+                        {renderDateValue(item.opening_date, item.opening_date_ad, "open", item.status)}
                       </span>
                     </div>
                     <div>
                       <span className="div-stat-label">Close</span>
                       <span className="div-stat-val">
-                        {renderDateValue(item.closing_date, item.closing_date_ad, "close")}
+                        {renderDateValue(item.closing_date, item.closing_date_ad, "close", item.status)}
                       </span>
                     </div>
                     <div>
